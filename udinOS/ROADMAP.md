@@ -1,0 +1,553 @@
+# Udin OS Roadmap
+
+Dokumen ini mencatat kondisi proyek saat ini, urutan kerja menuju sistem yang
+siap digunakan, dan kriteria untuk menyatakan setiap tahap selesai. Ini adalah
+roadmap kerja yang berkembang, bukan klaim bahwa fitur yang direncanakan sudah
+tersedia.
+
+## Status Saat Ini
+
+- **Boot UEFI dan UBP v1 — selesai dan terverifikasi di QEMU/OVMF.** UdinBoot
+  memuat kernel ELF tetap, menyerahkan informasi boot dengan buffer peta UEFI
+  yang ukurannya dinamis (batas raw 1 MiB dan batas UBP ternormalisasi 64 KiB),
+  dan kernel mencetak diagnostik melalui COM1.
+- **Fondasi CPU dan interrupt — gate QEMU terpenuhi.** GDT/TSS/IST, IDT dan
+  diagnostik exception, xAPIC/IOAPIC dengan fallback PIC, PIT, timer Local APIC,
+  PS/2 keyboard/mouse, COM1 RX, dan RTC telah diuji di QEMU. Exception masih
+  fatal kecuali #PF yang cocok persis dengan probe permission boot; x2APIC dan
+  SMP belum tersedia. Validasi NMI/MCE fisik masih terbuka.
+- **Manajemen memori — higher-half kernel, kebijakan dasar PMM, dan VMM awal
+  terverifikasi di QEMU.** ELF kernel dimuat di higher-half dengan izin
+  RX/R/RW per-segmen; PMM mengelola Conventional dan Boot Services non-runtime
+  hanya jika descriptor mendukung WB, mengecualikan atribut runtime pada tipe
+  apa pun, serta mempertahankan loader/ACPI/MMIO. Kandidat RAM tanpa WB tidak
+  dialokasikan dan bagian dalam HHDM dipetakan UC pada alias identity dan
+  HHDM.
+  VMM memverifikasi
+  permission, collision, rollback, dan reservasi guard page. Stack bootstrap
+  64 KiB memakai frame PMM dengan guard page bawah, probe fault/akses, dan
+  pergantian stack untuk idle loop. TSS RSP0 dan IST1-5 kini memakai enam
+  stack PMM ber-guard; probe #PF tambahan memverifikasi IST page-fault aktif
+  setelah TSS dipindahkan. Stack UEFI lama dan storage statis fallback tetap
+  nonaktif tetapi terpetakan melalui HHDM. UEFI MMIO dan MMIO Port Space serta
+  register APIC/IOAPIC diberi UC pada alias identitas/HHDM sebelum transisi;
+  akses runtime memakai HHDM.
+  GOP framebuffer yang valid sekarang diteruskan via UBP dan dimapping UC pada
+  kedua alias sebelum transisi; QEMU/OVMF memverifikasi mode BGR
+  1280x800 dan alias UC pada jalur APIC/NX serta PIC/no-NX. Splash statis
+  grafis/teks, scrollback, dan TTY kanonis terverifikasi; built-in `help`,
+  `clear`, dan `mem` diproses kernel. Ini belum shell umum. PCI memory BAR
+  terpasang yang berada di HHDM kini dipindai melalui configuration mechanism
+  1 dan diberi UC pada kedua alias sebelum transisi; BAR prefetchable dapat
+  dinaikkan ke WC hanya jika descriptor UEFI lengkap mendukung WC dan PAT
+  tersedia. Transisi identity map lulus di QEMU. UEFI cache attributes
+  diperlakukan sebagai capability; framebuffer juga tetap UC bila overlap
+  dengan BAR non-prefetchable. QEMU APIC/NX dan PIC/no-NX memverifikasi fallback
+  UC untuk framebuffer dan semua BAR serta boot sampai idle; WC belum terpilih
+  pada peta OVMF yang diuji. Descriptor ACPI Reclaim/NVS dan seluruh descriptor
+  beratribut runtime atau bertipe EFI Runtime Services Code/Data kini memiliki
+  cache selector bertipe: WB hanya jika capability WB UEFI mencakup descriptor,
+  selain itu UC; alias aktif diverifikasi saat boot. OVMF APIC/NX dan PIC/no-NX
+  sama-sama melaporkan
+  6 ACPI WB, 0 UC, serta 5 runtime WB, 0 UC selector; Runtime Services sendiri
+  belum dipanggil. Host test mencakup Conventional descriptor beratribut
+  runtime agar tidak masuk PMM; konfigurasi OVMF ini tidak menyediakan kasus
+  tersebut. Boot map OVMF tidak mengandung kasus Conventional/Boot Services
+  dengan atribut runtime; klasifikasi gabungan cache hanya teruji pada host
+  untuk kasus itu. Accounting runtime kini menghitung atribut runtime maupun
+  tipe Runtime Services. UEFI `EfiReservedMemoryType` kini memakai WB hanya
+  jika seluruh descriptor mendukung WB, selain itu UC; QEMU memverifikasi
+  1 WB dan 1 UC descriptor pada kedua jalur, termasuk fallback UC dan kedua
+  alias.
+  OVMF memverifikasi 92 selector WB untuk RAM pada jalur
+  APIC/NX dan 86 pada PIC/no-NX; kedua jalur mencatat 0 selector UC dan 0
+  halaman kandidat tanpa WB. Fallback UC RAM belum dipicu. UEFI
+  `EfiUnusableMemoryType` kini dihapus dari alias identity/HHDM dan diverifikasi
+  non-present; `EfiUnacceptedMemoryType` menggunakan perlindungan alias yang
+  sama dan belum memiliki acceptance protocol. `EfiPersistentMemory` tetap
+  non-PMM dan memakai WB hanya saat capability lengkap mendukung, selain itu
+  UC. Peta OVMF tidak berisi descriptor unusable, unaccepted, atau persistent,
+  sehingga jalur nyata jenis itu belum dipicu. `EfiMemoryMappedIOPortSpace`
+  kini memakai kebijakan UC yang sama dengan MMIO, tetapi descriptor jenis 12
+  tidak muncul pada peta OVMF yang diuji; jenis reserved/device lain tetap
+  belum diklasifikasikan.
+  Driver PCI, ECAM/segmen lain, allocator stack umum, dan heap belum tersedia.
+- **Framebuffer — handoff GOP dan boot splash tersedia.** Bootloader
+  memvalidasi mode aktif; kernel memakai UC sebagai default dan hanya memilih
+  WC jika seluruh descriptor MMIO framebuffer mengiklankan capability itu serta
+  PAT tersedia dan tidak overlap BAR non-prefetchable. Kernel menampilkan
+  splash statis lalu console teks jika metadata valid. Console menerima teks PS/2
+  Set 1 dan mendukung wrap, backspace, newline, tab, serta scroll baris yang
+  terlihat. Hingga 256 baris total disimpan sebagai scrollback dan dapat
+  dinavigasi dengan PageUp/PageDown. TTY mengedit baris hingga 128 byte,
+  menerima Tab sebagai spasi, dan mengantrekan hingga 8 baris yang dikirim
+  melalui Enter; input penuh dilaporkan dan tidak menimpa isi. Mode
+  unsupported/unavailable tidak menghalangi boot. ANSI mendukung SGR warna/
+  bold/reset, erase line/screen, serta cursor position/movement CSI `H`/`f`,
+  `A`-`D`, `G`, dan `d`; extended color belum tersedia. Baris TTY diproses oleh
+  built-in command dispatcher kernel
+  `help`, `clear`, dan `mem`; parser `no_std` diuji pada host. Ini belum
+  merupakan shell umum: belum ada argumen command, program, atau proses.
+- Belum ada scheduler/proses, user-space, syscall, storage/UdinFS, networking,
+  shell user-space, atau GUI.
+- `make test` menjalankan host unit test bootloader map sizing, UBP, PMM, input,
+  PCI BAR decoding, shell parser, dan terminal. `make qemu-test` membangun image
+  lalu menjalankan QMP boot/interaksi untuk APIC/NX dan PIC/no-NX, termasuk
+  keyboard/TTY, clear framebuffer, COM1 RX, mouse, scrollback key events, serta
+  boot probes memori, PCI, cache, dan interrupt.
+
+**Titik lanjut:** perluas klasifikasi cache ke reserved/device ranges lain
+hanya dengan kontrak kepemilikan dan capability yang dapat dibuktikan; jangan
+menyimpulkan policy dari tipe reserved saja. Unusable/unaccepted memory
+dikecualikan dari alias kernel; protokol penerimaan unaccepted belum tersedia.
+Fallback UC teruji untuk `EfiReservedMemoryType`; uji fallback RAM serta WC
+framebuffer dan prefetchable PCI BAR pada firmware yang memicu jalur tersebut.
+Transisi identity map kini terverifikasi pada boot single-core QEMU; allocator stack
+untuk task/thread masa depan belum tersedia. TTY sudah terhubung ke built-in
+command kernel; perluas menjadi shell user-space hanya setelah proses, syscall,
+dan eksekusi program tersedia.
+Pertahankan baseline boot dan interrupt.
+Validasi fisik NMI/MCE dicatat sebagai keterbatasan, bukan penghalang untuk
+mengerjakan subsistem yang tidak bergantung padanya. Jangan mengulang
+investigasi boot/ELF/exception yang sudah terverifikasi kecuali ada regresi.
+
+## Cara Kerja dan Aturan Gate
+
+Setiap tahap dikerjakan dalam potongan kecil dengan siklus berikut:
+
+1. Tinjau implementasi dan dokumentasi terkait; pastikan batas API, invariants,
+   dan dependensi sebelum mengubah kode.
+2. Implementasikan satu bagian yang dapat diuji mandiri. Jangan menandai stub,
+   mock, atau `todo!()` sebagai fitur selesai.
+3. Jalankan build dan tes paling kecil yang relevan; lanjutkan dengan uji
+   QEMU/OVMF untuk perilaku kernel dan perangkat.
+4. Catat hasil, keterbatasan, serta perangkat/konfigurasi yang benar-benar diuji
+   di dokumentasi terkait.
+5. Tutup gate hanya jika kriteria terukur terpenuhi. Jika tidak, laporkan
+   kegagalan dan lanjutkan perbaikan sebelum bergantung pada fitur tersebut.
+
+Urutan di bawah menunjukkan dependensi utama. Sebagian pekerjaan yang sudah
+ada (terutama interrupt dan driver dasar) boleh dipertahankan atau dirapikan
+lebih awal, tetapi subsistem baru tidak boleh mengasumsikan fitur yang belum
+memenuhi gate.
+
+## Tahapan Pengembangan
+
+### 0. Menjaga Baseline dan Menetapkan Kontrak
+
+- Catat konfigurasi toolchain, target kernel, peta memori, UBP, dan jalur build
+  yang benar-benar digunakan.
+- Ubah acceptance criteria menjadi tes yang bisa diulang; bedakan uji host,
+  QEMU, dan hardware fisik.
+- Pertahankan `make build`, `make image`, dan boot serial sebagai tes regresi.
+
+**Gate:** build dan boot baseline tetap berhasil, log hasil uji jelas, dan
+perubahan arsitektur berikutnya memiliki kontrak terdokumentasi.
+
+### 1. UdinBoot, UBP, dan Boot-to-Serial — selesai
+
+- Boot UEFI mandiri, validasi dan pemuatan ELF kernel, handoff UBP, serta
+  diagnostik COM1.
+- Jadikan boot GPT/FAT32 dengan QEMU/OVMF sebagai jalur verifikasi regresi.
+
+**Gate terpenuhi:** boot normal mencapai kernel dan UBP tervalidasi. Buka
+kembali tahap ini hanya jika tes regresi menemukan masalah.
+
+**Progress buffer peta UEFI dinamis:** buffer raw kini dihitung dari kebutuhan
+firmware dengan slack 32 descriptor dan batas 1 MiB; jumlah entry ternormalisasi
+tetap dibatasi kapasitas UBP 64 KiB. `cargo fmt --all -- --check`, `make test`
+(68 host tests), dan `make image` lulus. QEMU/OVMF Q35 256 MiB APIC/NX dan
+`qemu64,-apic,-nx` PIC/no-NX masing-masing memvalidasi UBP v1 dan mencapai idle
+dengan 111 dan 105 entry. Jalur resize saat `EFI_BUFFER_TOO_SMALL` serta
+penolakan batas map tidak dipicu oleh peta OVMF ini; sizing/overflow/cap
+dites di host.
+
+**Progress konsistensi UBP:** kernel kini menolak header jika salinan
+`memory_map` tidak cocok dengan entry pertama array eksternal, tanpa mengubah
+layout v1. `make test` (69 host tests), `make image`, serta boot QEMU/OVMF
+APIC/NX dan PIC/no-NX lulus; keduanya mencapai idle. Data eksternal tetap tidak
+tercakup checksum header, sehingga record tetap divalidasi secara struktural.
+
+**Progress retry peta UEFI:** helper yang dipakai bootloader kini diuji dengan
+mock firmware untuk stale map key, status buffer terlalu kecil sebelum/sesudah
+ExitBootServices, stride/version descriptor, batas jumlah entry, dan siklus
+alokasi ulang lengkap. Mock memaksa peta tumbuh, lalu memverifikasi blok lama
+dibebaskan, kebutuhan di-query ulang, blok baru dialokasikan, dan handoff
+berhasil; batas empat alokasi juga diuji. `make test` (79 host tests),
+`make image`, serta boot APIC/NX dan PIC/no-NX lulus. OVMF mencapai idle tetapi
+tidak memicu siklus alokasi ulang secara alami; verifikasi siklus tersebut
+berasal dari mock firmware, bukan dari firmware nyata.
+
+**Progress validasi file UEFI:** hasil `LocateProtocol`, `OpenVolume`, dan
+`Open` kini menolak handle null saat firmware mengembalikan sukses. File read
+menggunakan slice berkapasitas eksplisit dan menolak panjang hasil yang melebihi
+buffer 16 MiB. Path kosong, embedded NUL, non-ASCII, atau lebih dari 31 code
+unit ditolak sebelum operasi file; path valid dikonversi ke UTF-16 dengan
+terminator. Handle file dan volume ditutup setelah read, dan buffer staging
+16 MiB dilepas setelah ELF dimuat atau ketika read/load gagal, sebelum peta
+memori final diambil. Mock tests mencakup handle, ukuran hasil baca, batas
+path, dan kedua upaya close pada jalur gagal. `make test` (88 host tests),
+`make image`, serta boot QEMU/OVMF APIC/NX dan PIC/no-NX lulus; keduanya
+mencapai idle dan menunjukkan 63.737/63.738 frame PMM tersedia.
+
+### 2. CPU, Exception, Interrupt, dan Diagnostik — gate QEMU terpenuhi
+
+- Pertahankan dan uji ulang GDT/TSS/IST, IDT, exception frame, panic path, serta
+  routing APIC/IOAPIC dan fallback PIC.
+- Tambahkan kebijakan exception recovery hanya jika kontrak return dan
+  pemulihan state CPU dapat diuji; selain itu biarkan exception fatal.
+- Tinjau batas `unsafe`, masking IRQ saat setup, urutan EOI, dan diagnostik.
+- Lanjutkan validasi perangkat fisik untuk NMI/MCE dan konfigurasi interrupt
+  yang memang tersedia; dokumentasikan perangkat yang diuji.
+
+**Gate QEMU terpenuhi:** boot dan uji terkontrol exception/IRQ tercatat; jalur
+APIC dan fallback berfungsi. Validasi fisik NMI/MCE, x2APIC, SMP, serta
+exception recovery tetap menjadi batas dukungan dan pekerjaan lanjutan.
+
+### 3. Manajemen Memori — higher-half dan kebijakan dasar boot-tested; fase masih terbuka
+
+- Rancang tipe alamat/frame dan pemetaan kepemilikan dari informasi memori UBP.
+- UdinBoot menyerahkan peta memori UEFI ternormalisasi; kernel memvalidasi
+  entri dan melaporkan jumlah memori konvensional.
+- PMM mengalokasikan region konvensional dan mereklamasi Boot Services
+  Code/Data setelah `ExitBootServices` hanya jika tidak beratribut runtime.
+  Atribut runtime mengecualikan descriptor dari allocator tanpa bergantung
+  pada tipe memory map-nya; hanya kandidat dengan capability WB yang
+  dialokasikan. Kandidat tanpa WB dikeluarkan dan dipetakan UC jika berada di
+  HHDM. Loader, ACPI, runtime, MMIO, dan tipe reserved lain tetap dikecualikan.
+  Seluruh descriptor divalidasi agar tidak overlap;
+  accounting mencatat kategori dan rentang di luar batas mapping, dengan
+  kategori runtime meliputi atribut runtime atau tipe Runtime Services. Kernel,
+  boot info, GDT, dan page tables tetap reserved melalui tipe UEFI Loader.
+- PMM menggabungkan region bersebelahan, menolak overlap/double-free, serta
+  mengecualikan frame fisik nol dan alamat di luar batas pemetaan 512 GiB.
+  Metadata saat ini memiliki kapasitas tetap.
+- VMM awal memetakan/menghapus halaman 4 KiB di address space aktif,
+  menolak collision tanpa memutasi mapping, mengalokasikan page-table dari PMM,
+  melakukan `invlpg`, membersihkan page-table kosong, dan mengembalikan
+  alokasi tabel parsial saat OOM. `CR0.WP` aktif; `EFER.NXE` diaktifkan jika
+  CPU mendukung.
+- HHDM awal memetakan rentang fisik 512 GiB menggunakan halaman 1 GiB yang
+  writable dan NX jika tersedia, lalu memverifikasi akses melalui alias.
+  Pemetaan ini broad; bukan kebijakan final per jenis region/perangkat.
+- Page-table frame diakses melalui identity map sebelum HHDM siap, lalu melalui
+  HHDM. Setelah boot info/ACPI dikonsumsi dan eksekusi berpindah ke stack PMM
+  ber-guard, kernel menghapus PML4 entry identity-map dan menginvalidasi TLB
+  global/non-global; transisi menolak CR4.PCIDE yang belum didukung. Probe
+  menguji fault non-present pada alamat identity PMM dan akses HHDM yang tetap
+  valid.
+- VMM memecah mapping 1 GiB ke 2 MiB dan 2 MiB ke 4 KiB saat operasi meminta
+  satu halaman di dalamnya; smoke test QEMU memverifikasi fault write-protect
+  dan NX lalu memulihkan mapping pada alias HHDM. Uji ini kernel-mode; belum
+  membuktikan isolasi user-space atau penggabungan kembali huge page.
+- Registry guard page VMM menerima hingga 64 halaman virtual canonical yang
+  belum dipetakan; mapping ke alamat terdaftar ditolak sebelum alokasi tabel
+  atau mutasi page table. Probe QEMU memverifikasi #PF non-present yang tepat
+  serta tidak adanya perubahan jumlah frame pada percobaan mapping.
+- Stack bootstrap kernel 64 KiB dialokasikan dari PMM pada rentang virtual
+  khusus, dengan guard page 4 KiB di bawahnya. Setiap halaman stack dipetakan
+  writable dan NX saat CPU mendukungnya; boot menguji guard #PF dan akses
+  baca/tulis stack, lalu berpindah ke stack itu sebelum idle. Stack UEFI lama
+  tetap tidak aktif dan dipetakan melalui HHDM.
+- Setelah PMM/VMM siap, TSS RSP0 serta IST1-5 dialihkan ke enam stack 16 KiB
+  dari frame PMM, masing-masing dengan guard 4 KiB. Setup menguji tiap guard
+  dan mapping, memverifikasi ulang pointer TSS, lalu menguji guard IST page
+  fault sekali lagi untuk memastikan handler aktif memakai stack baru. Storage
+  statis tetap menjadi fallback; ini belum menyediakan stack task/thread.
+- Cache policy MMIO mengatur PAT index 3 ke UC dan index 4 ke WC sambil
+  mempertahankan index 0 WB. Descriptor UEFI tipe MMIO dan register LAPIC/IOAPIC
+  diberi UC; PCI BAR prefetchable hanya dinaikkan ke WC jika seluruh rentang
+  page-rounded ditutupi descriptor `EfiMemoryMappedIO` yang mengiklankan WC dan
+  PAT tersedia. GOP framebuffer memakai aturan sama serta tetap UC bila
+  overlap BAR non-prefetchable. UEFI cache attributes adalah capability, bukan
+  status cache aktif. Kedua alias diperbarui sebelum identity map dilepas;
+  setelah transisi, operasi cache policy memakai alias HHDM. Descriptor ACPI
+  Reclaim/NVS serta descriptor bertipe EFI Runtime Services Code/Data atau
+  beratribut runtime memakai selector PTE WB hanya jika descriptor lengkap
+  mengiklankan capability WB, selain itu UC.
+  Reclaimable RAM dengan capability WB mempertahankan selector WB awal dan
+  diverifikasi di kedua alias; kandidat tanpa WB dikeluarkan dari PMM dan
+  dikonfigurasi UC pada alias yang aktif.
+  UEFI `EfiReservedMemoryType` kini memilih WB hanya jika descriptor lengkap
+  mendukung WB; selain itu dipetakan UC dengan verifikasi kedua alias dan
+  guard overlap PMM. `EfiUnusableMemoryType` tidak diberi cache type karena
+  rentangnya dikeluarkan dari kedua alias; helper membelah huge page partial
+  dan menghapus leaf yang tercakup penuh. `EfiUnacceptedMemoryType` memakai
+  exclusion alias yang sama, tetapi halaman belum di-accept; platform
+  acceptance belum didukung. `EfiPersistentMemory` tetap tidak masuk PMM,
+  memilih WB hanya dengan capability WB lengkap, selain itu UC.
+  OVMF QEMU kedua jalur memverifikasi 6 ACPI dan 5 Runtime Services range dengan
+  selector WB, tanpa range UC; kedua UC fallback firmware belum terpicu.
+  `EfiReservedMemoryType` menunjukkan 1 WB dan 1 UC range pada kedua jalur,
+  sehingga fallback UC-nya teruji. MTRR tidak dibaca balik untuk memverifikasi
+  effective cache type; kernel juga belum memanggil Runtime Services. RAM
+  menunjukkan 92/86 selector WB, 0 UC, dan 0 kandidat tanpa WB pada jalur
+  APIC/NX dan PIC/no-NX; fallback UC RAM belum terpicu. Reserved/device
+  regions lain belum diklasifikasikan. PMM host test menolak alokasi unusable,
+  persistent, dan unaccepted memory. Probe QEMU memverifikasi unmap/fault/
+  restore alias pada frame uji; firmware OVMF tidak menyediakan descriptor
+  unusable/unaccepted/persistent.
+- Kernel kini dipautkan pada `0xffff_ffff_8000_0000`; UdinBoot memetakan
+  `.text` RX, `.rodata` R, dan `.data`/`.bss` RW/NX (NX jika didukung), serta
+  menyesuaikan alias identity kernel pada handoff. Kernel menghapus PML4 entry
+  identity-map setelah seluruh pointer boot dan ACPI dikonsumsi, tabel halaman
+  memakai HHDM, dan eksekusi berpindah ke stack PMM ber-guard. Transisi
+  menolak CR4.PCIDE yang belum didukung, menginvalidasi TLB global/non-global,
+  lalu menguji fault identity non-present dan akses HHDM yang tetap hidup.
+  Probe tambahan melakukan VMM map/write/read/unmap setelah transisi dan
+  memeriksa alias HHDM. Probe QEMU juga menguji RO, RW, dan NX; HHDM tetap
+  broad writable dan bukan isolasi user-space.
+- Lanjutkan kebijakan MMIO/cache per-region untuk reserved/device range selain
+  UEFI `EfiReservedMemoryType` yang belum terklasifikasi. Identity-map
+  transition telah selesai untuk jalur
+  single-core QEMU; transisi PCID/SMP belum didukung.
+- Tambahkan allocator heap/slab hanya setelah sumber frame dan pemetaan virtual
+  stabil. Aktifkan `alloc` setelah global allocator milik OS siap.
+- Tambahkan tes host untuk algoritma murni serta tes QEMU untuk alokasi,
+  pembebasan, permission, dan kegagalan alokasi.
+
+**Gate:** tidak ada frame reserved yang dialokasikan sebagai bebas; mapping dan
+permission diuji; alokasi/pembebasan berulang tidak merusak kernel.
+
+**Progress guarded boot stacks:** `make test` (52 host tests),
+`cargo fmt --all -- --check`, `make build`, dan `make image` lulus.
+QEMU/OVMF APIC/NX dan
+`-cpu qemu64,-apic,-nx` PIC/no-NX masing-masing memverifikasi guard fault,
+stack TSS yang terpasang, probe IST page-fault aktif, dan marker idle setelah
+pergantian stack. QMP mengirim `a` dan Enter; TTY melaporkan baris dari PS/2
+IRQ pada stack baru di kedua jalur. Keduanya mencapai idle.
+
+**Progress identity-map transition:** `cargo fmt --all -- --check`, `make test`
+(52 host tests), `make build`, dan `make image` lulus. QEMU/OVMF Q35 256 MiB
+APIC/NX dan `-cpu qemu64,-apic,-nx` PIC/no-NX mencapai idle setelah melaporkan
+PML4 identity entry dihapus, fault non-present terverifikasi pada frame PMM,
+akses HHDM tetap benar, dan VMM map/write/read/unmap lulus. QMP `a`+Enter
+sesudah transisi menghasilkan baris TTY pada kedua jalur; APIC juga
+menyelesaikan 100 tick timer setelah transisi. PCID-enabled boot dan validasi
+perangkat fisik tidak tercakup.
+
+**Progress 2026-12-08:** `make test` meloloskan 25 host tests (16 PMM, 9 UBP);
+`make build`, `make image`, dan `cargo fmt --all -- --check` berhasil.
+QEMU/OVMF boot mencapai idle dengan APIC dan PIC fallback, termasuk CPU tanpa
+NX. Probe boot memverifikasi higher-half `.text`/`.rodata` read-only, `.data`
+writable, NX saat tersedia, VMM collision rejection, rollback alokasi tabel
+parsial, guard-page write fault, penolakan mapping ke guard tanpa alokasi
+tambahan, serta alias MMIO UC pada jalur APIC. QEMU/OVMF APIC/NX dan
+`-cpu qemu64,-apic,-nx` PIC/no-NX mencapai idle; keduanya melaporkan GOP
+1280x800 BGR, base `0x80000000`, size 4,096,000 byte, dan alias UC
+terverifikasi serta merender splash. QEMU screendump pixel checks mengonfirmasi
+warna aksen, latar, judul, dan subjudul. Jalur unsupported tetap non-fatal
+sesuai kontrak UBP. Hasil dan batas verifikasi ada di
+`docs/MEMORY_MANAGEMENT.md`.
+
+### 4. Sinkronisasi, Timer, dan SMP
+
+- Rapikan abstraksi timer dan sumber waktu monotonic di atas timer yang sudah
+  tersedia.
+- Tambahkan primitive atomik dan lock dengan aturan interrupt/RAII yang jelas.
+- Siapkan data per-CPU dan IPI; implementasikan x2APIC bila dibutuhkan.
+- Boot AP dengan INIT/SIPI dan uji komunikasi, interrupt, serta sinkronisasi
+  antar-core setelah single-core stabil.
+
+**Gate:** SMP dinyatakan tersedia hanya setelah tes multi-core berulang lolos,
+termasuk isolasi state per-CPU dan komunikasi IPI. Jika belum, sistem tetap
+single-core secara eksplisit.
+
+### 5. Arsitektur Driver dan Enumerasi Perangkat
+
+- Tetapkan kontrak driver bus, device, block, character, dan network; pisahkan
+  probing perangkat dari penggunaan driver.
+- Implementasikan enumerasi PCI/PCIe, BAR, interrupt MSI/MSI-X yang aman, dan
+  fondasi DMA.
+- Pertahankan serial, PS/2, timer, dan RTC sebagai driver awal; tambahkan
+  framebuffer/GOP dan Virtio sesuai kebutuhan QEMU.
+- Uji kegagalan inisialisasi: perangkat tidak dikenal atau konfigurasi tidak
+  didukung tidak boleh menyebabkan IRQ liar.
+
+**Gate:** perangkat QEMU yang didukung terdeteksi dengan resource tervalidasi;
+driver yang gagal tidak merusak perangkat lain; HCL hanya berisi hasil nyata.
+
+### 6. Proses, Thread, dan Scheduler
+
+- Definisikan lifecycle proses/thread, stack, kepemilikan address space, dan
+  state transisi.
+- Implementasikan context switch dan scheduler kooperatif terlebih dahulu,
+  kemudian preemptive berbasis timer.
+- Tambahkan sleep/block/wakeup, cleanup resource, dan primitive sinkronisasi
+  yang diperlukan.
+- Uji fairness dasar, yield, timer preemption, exit/reaping, serta jalur panic.
+
+**Gate:** banyak thread berjalan dan berhenti berulang tanpa korupsi state atau
+resource yang tertinggal; kebijakan scheduler terdokumentasi.
+
+### 7. Isolasi User-space, ELF64, dan UdinSys
+
+- Tetapkan ABI UdinSys internal: calling convention, struktur data, error, dan
+  versi kontrak.
+- Buat address space Ring 3, transisi CPU, validasi pointer user, serta loader
+  ELF64 dengan permission segmen.
+- Implementasikan syscall minimum yang diperlukan untuk menjalankan dan
+  menghentikan program; perluas ABI hanya dengan tes dan dokumentasi.
+- Tambahkan IPC dasar jika diperlukan oleh init dan layanan.
+
+**Gate:** program uji ELF64 berjalan di Ring 3, tidak dapat mengakses memori
+kernel, syscall memvalidasi argumen, dan program dapat exit tanpa merusak proses
+lain.
+
+### 8. Block Storage dan UdinFS
+
+- Mulai dari driver block Virtio untuk QEMU dan API block/cache.
+- Validasi GPT dan batas partisi sebelum membaca/menulis.
+- Spesifikasikan format UdinFS sebelum implementasi: layout, metadata,
+  konsistensi, dan perilaku saat mati mendadak.
+- Implementasikan operasi file/direktori, formatter, pemeriksa filesystem,
+  lalu journaling/recovery setelah format dasar teruji.
+
+**Gate:** format, mount, operasi baca/tulis, remount, dan pemeriksaan konsistensi
+berhasil pada disk image; tes kerusakan/crash tidak menghasilkan klaim recovery
+yang belum dibuktikan.
+
+### 9. VFS dan Layanan Sistem
+
+- Satukan file, direktori, device, pipe, dan filesystem melalui VFS.
+- Tambahkan descriptor per proses, mount table, `/dev`, dan `/sys` secara
+bertahap.
+- Implementasikan layanan dasar untuk logging, waktu, perangkat, storage, dan
+supervisi proses sesuai kebutuhan nyata.
+
+**Gate:** aplikasi memakai API file yang konsisten; mount dan descriptor
+memiliki aturan lifecycle dan error yang teruji.
+
+### 10. Input, Terminal, dan Konsol
+
+- Input PS/2 Set 1 kini dibuffer pada SPSC ring dari ISR, lalu diterjemahkan
+  di idle loop menjadi event/keycode, modifier, dan byte ASCII keymap US
+  (Shift, Caps Lock, dan Num Lock).
+- Console teks framebuffer kini menggambar ASCII, menggemakan input keyboard,
+  mendukung backspace/tab/newline, membungkus baris, dan menggulir baris tampak.
+  Buffer fixed-capacity menyimpan hingga 256 baris total; PageUp/PageDown
+  menavigasi riwayat, dan output baru mengembalikan tampilan ke baris aktif.
+  TTY kanonis mengedit baris hingga 128 byte, mengubah Tab menjadi satu spasi,
+  dan menaruh hingga 8 baris selesai ke antrean; Enter menyerahkan baris dan
+  menampilkan prompt baru. Kernel menjalankan built-in `help`, `clear`, dan
+  `mem`; perintah tak dikenal dan argumen yang tidak didukung dilaporkan.
+  `clear` hanya menghapus konsol framebuffer. Host tests memeriksa parser dan
+  QEMU APIC/NX menguji dispatch lewat input keyboard; QEMU PIC/no-NX mencapai
+  idle. Ini bukan shell umum: proses, argumen, dan program user-space belum
+  tersedia. Parser ANSI mendukung SGR 8 warna/bright, bold/reset, CSI erase
+  line/screen, serta cursor position/movement `H`/`f`, `A`-`D`, `G`, dan `d`;
+  sequence malformed dibuang. Extended color belum didukung. QEMU screendump
+  sebelumnya mengonfirmasi teks berwarna.
+- Shell user-space tetap bergantung pada proses, syscall, dan eksekusi program;
+  virtual console tetap opsional.
+- USB xHCI/HID menjadi target kompatibilitas lanjutan, bukan prasyarat klaim
+  input PS/2.
+
+**Gate input/terminal terpenuhi sebagian:** keyboard menghasilkan input teks
+untuk built-in command kernel; tampilan framebuffer dan jalur serial tersedia
+untuk diagnosis. Shell user-space tetap menunggu tahap proses dan syscall.
+
+### 11. Runtime User-space dan `udin-init`
+
+- Buat target user-space, entry runtime, allocator, dan pustaka `libudin`
+  minimal di atas UdinSys.
+- Jalankan `udin-init` sebagai PID 1; mount filesystem dan mulai layanan
+  minimum.
+- Definisikan perilaku jika init atau layanan penting gagal.
+
+**Gate:** boot berakhir pada init user-space yang berjalan stabil, melaporkan
+error, dan dapat memulai proses pengguna.
+
+### 12. `udsh` dan Utilitas
+
+- Implementasikan shell dengan tokenizer/parser, perintah, argumen, cwd,
+  environment, exit status, dan eksekusi program.
+- Built-in command kernel `help`/`clear`/`mem` sudah tersedia sebagai tahap
+  awal dan bukan pengganti shell user-space.
+- Tambahkan redirection/pipeline/background hanya setelah proses, file, dan IPC
+  terkait siap.
+- Bangun utilitas file/sistem yang diperlukan penggunaan harian.
+
+**Gate:** pengguna dapat masuk ke shell, menjalankan program, memeriksa dan
+memanipulasi file, serta melihat error/exit status secara konsisten.
+
+### 13. Networking
+
+- Implementasikan driver Virtio-Net dan buffer paket setelah model driver dan
+  DMA siap.
+- Bangun Ethernet/ARP, IPv4/ICMP, UDP, lalu TCP; tambahkan DHCP/DNS dan socket
+  UdinSys sesuai urutan dependensi.
+- Uji packet parser dengan host tests dan konektivitas end-to-end menggunakan
+  jaringan virtual QEMU.
+
+**Gate:** tes terukur untuk ARP/IP/ICMP dan koneksi transport yang didukung
+berhasil; fitur protokol yang belum ada tidak diklaim.
+
+### 14. Keamanan dan Hardening
+
+- Terapkan NX/WP dan, jika CPU serta desain mendukung, SMEP/SMAP.
+- Audit validasi syscall, arithmetic/bounds, permission file, dan batas
+  privilege.
+- Tinjau setiap area `unsafe` serta invariants memori, DMA, interrupt, dan
+  concurrency.
+- Pertimbangkan capability, ASLR/KASLR, integritas binary, dan Secure Boot
+  setelah fondasi dan sumber entropi dapat diverifikasi.
+
+**Gate:** threat model dan batas fitur tercatat; tes negatif membuktikan
+isolasi/permission; klaim hardening dibatasi pada mitigasi yang benar-benar
+aktif dan teruji.
+
+### 15. Power Management
+
+- Implementasikan idle yang sesuai scheduler dan konfigurasi CPU.
+- Tambahkan reboot/shutdown melalui ACPI setelah tabel dan register terkait
+  divalidasi.
+- Dokumentasikan fitur suspend, baterai, dan thermal sebagai lanjutan kecuali
+  telah diuji pada perangkat yang didukung.
+
+**Gate:** reboot dan shutdown teruji pada konfigurasi yang didukung tanpa
+mengganggu filesystem; fitur yang belum diuji tidak dianggap tersedia.
+
+### 16. UdinDisplay / GUI
+
+- Bangun graphics abstraction dan render dasar di atas framebuffer.
+- Tambahkan input routing, window/compositor, IPC, dan toolkit secara bertahap.
+- Pertimbangkan Virtio-GPU setelah mode framebuffer stabil.
+
+**Gate:** sesi grafis dapat dimulai dari user-space, menerima input, dan tetap
+memiliki jalur pemulihan/diagnostik yang jelas. GUI bukan prasyarat untuk
+menyebut sistem siap digunakan lewat terminal.
+
+### 17. Packaging, Reproducibility, dan Release
+
+- Perluas build menjadi clean build yang deterministik; sediakan target build,
+  test, lint, image, run, dan debug yang terdokumentasi.
+- Otomatiskan tes boot QEMU dan pemeriksaan log/exit status; sediakan simbol dan
+  alur GDB.
+- Buat image GPT dengan ESP dan partisi UdinFS; tambahkan ISO UEFI jika
+  kebutuhan distribusi menuntutnya.
+- Dokumentasikan konfigurasi QEMU, toolchain, hardware yang diuji, batasan,
+  known issues, dan prosedur instalasi/boot.
+
+**Gate:** checkout bersih dapat dibangun ulang dan diuji dari instruksi
+dokumentasi; image boot pada target yang tercantum; tidak ada klaim fitur yang
+melampaui hasil pengujian.
+
+## Definisi “Siap Dipakai”
+
+Udin OS dapat disebut **siap dipakai untuk penggunaan dasar** setelah clean
+build dapat menghasilkan image bootable, boot stabil, kernel mengelola memori,
+input dan output terminal berfungsi, user-space terisolasi dapat menjalankan
+init/shell/program, dan penyimpanan UdinFS dapat digunakan secara andal.
+Proses build dan tes harus dapat diulang serta keterbatasan perangkat keras
+didokumentasikan.
+
+Networking, SMP, GUI, Secure Boot, dan dukungan perangkat fisik yang lebih luas
+merupakan kemampuan lanjutan: jangan menyatakan semuanya tersedia sebagai
+syarat siap pakai dasar kecuali memang telah selesai dan diverifikasi.
+
+## Catatan Progres
+
+Perbarui bagian **Status Saat Ini**, status fase, dan gate terkait setiap kali
+ada milestone yang benar-benar diuji. Cantumkan perintah, konfigurasi, dan hasil
+penting di dokumen teknis terkait, bukan hanya menandai kotak selesai.

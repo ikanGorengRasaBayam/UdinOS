@@ -1,0 +1,432 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Udin OS Contributors
+
+#![no_std]
+#![no_main]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+use core::fmt::Write;
+use udin_input::KeyCode;
+use udin_terminal::{LineDiscipline, LineInputAction, LineQueueError};
+use udin_ubp::UdinBootInfo;
+
+const TTY_LINE_BYTES: usize = 128;
+const TTY_QUEUE_LINES: usize = 8;
+
+mod arch;
+mod framebuffer;
+pub(crate) mod memory;
+mod serial;
+mod shell;
+
+#[no_mangle]
+#[link_section = ".text._start"]
+pub extern "C" fn _start(boot_info: *const UdinBootInfo) -> ! {
+    kmain(boot_info)
+}
+
+fn kmain(boot_info: *const UdinBootInfo) -> ! {
+    unsafe {
+        core::arch::asm!("cli", options(nomem, nostack));
+    }
+    let serial = serial::SerialPort::new(0x3f8);
+    if let Err(reason) = serial.init() {
+        serial::write_raw("COM1 initialization failed: ");
+        serial::write_raw(reason);
+        serial::write_raw("\n");
+        halt();
+    }
+    serial::set_writer(serial);
+    arch::init_cpu();
+
+    if boot_info.is_null() {
+        serial::write_raw("Udin OS (Rust): invalid boot information\n");
+        halt();
+    }
+
+    // SAFETY: UdinBoot identity-maps boot_info and retains its LoaderData allocation.
+    let info = unsafe { &*boot_info };
+    if !info.validate() {
+        serial::write_raw("Udin OS (Rust): UBP validation failed\n");
+        halt();
+    }
+    // SAFETY: UdinBoot stores the complete map in the adjacent LoaderData
+    // allocation and identity-maps it for the lifetime of the kernel.
+    let memory_map = unsafe { info.memory_map_entries() };
+    let Some(memory_map) = memory_map else {
+        serial::write_raw("Udin OS (Rust): invalid UBP memory map\n");
+        halt();
+    };
+    let memory_summary = match udin_ubp::summarize_memory_map(memory_map) {
+        Ok(summary) => summary,
+        Err(_) => {
+            serial::write_raw("Udin OS (Rust): malformed UBP memory map\n");
+            halt();
+        }
+    };
+    let mut memory_status = match memory::initialize(memory_map, info.framebuffer) {
+        Ok(status) => status,
+        Err(memory::MemoryInitError::Physical) => {
+            serial::write_raw("Udin OS (Rust): physical memory manager initialization failed\n");
+            halt();
+        }
+        Err(memory::MemoryInitError::NoUsableMemory) => {
+            serial::write_raw(
+                "Udin OS (Rust): no PMM-usable memory below HHDM; WB capability is required\n",
+            );
+            halt();
+        }
+        Err(memory::MemoryInitError::Paging) => {
+            serial::write_raw("Udin OS (Rust): virtual memory manager initialization failed\n");
+            halt();
+        }
+        Err(memory::MemoryInitError::Framebuffer) => {
+            serial::write_raw("Udin OS (Rust): framebuffer mapping failed validation\n");
+            halt();
+        }
+    };
+    // SAFETY: PMM/VMM, GDT, and IDT are initialized; boot remains single-core
+    // with interrupts disabled while the TSS stacks are replaced.
+    if let Err(reason) =
+        unsafe { arch::initialize_guarded_exception_stacks(memory_status.nx_enabled) }
+    {
+        serial::write_raw("Udin OS (Rust): guarded TSS stack initialization failed: ");
+        serial::write_raw(reason);
+        serial::write_raw("\n");
+        halt();
+    }
+    // SAFETY: Boot is still single-core and interrupts remain disabled.
+    let framebuffer_wc_allowed = match unsafe { arch::initialize_pci(memory_map, info.framebuffer) }
+    {
+        Ok(allowed) => allowed,
+        Err(reason) => {
+            serial::write_raw("Udin OS (Rust): PCI MMIO initialization failed: ");
+            serial::write_raw(reason);
+            serial::write_raw("\n");
+            halt();
+        }
+    };
+    let framebuffer_wc_enabled = if memory_status.framebuffer_mapped && framebuffer_wc_allowed {
+        // SAFETY: The framebuffer was mapped UC during memory initialization;
+        // PCI setup is complete and boot remains serialized with interrupts off.
+        match unsafe {
+            memory::paging::try_enable_framebuffer_write_combining(info.framebuffer, memory_map)
+        } {
+            Ok(enabled) => enabled,
+            Err(_) => {
+                serial::write_raw("Udin OS (Rust): framebuffer cache policy update failed\n");
+                halt();
+            }
+        }
+    } else {
+        false
+    };
+    let framebuffer_render_error = if memory_status.framebuffer_mapped {
+        // SAFETY: Memory initialization verified the framebuffer mapping and
+        // any supported cache-policy update completed before this render.
+        match unsafe { framebuffer::render_boot_splash(info.framebuffer) } {
+            Ok(()) => None,
+            Err(reason) => Some(reason),
+        }
+    } else {
+        None
+    };
+    arch::init_interrupts(info.rsdp_address);
+
+    // SAFETY: Boot remains single-core with interrupts disabled; the IDT and
+    // page-fault recovery path are already initialized.
+    let stack = match unsafe {
+        memory::stack::allocate(
+            memory::stack::BOOTSTRAP_STACK_SLOT,
+            memory::stack::BOOTSTRAP_STACK_PAGE_COUNT,
+            memory_status.nx_enabled,
+        )
+    } {
+        Ok(stack) => stack,
+        Err(reason) => {
+            serial::write_raw("Udin OS (Rust): kernel stack initialization failed: ");
+            serial::write_raw(reason);
+            serial::write_raw("\n");
+            halt();
+        }
+    };
+    let stack_top = stack.top;
+    // SAFETY: Interrupts remain disabled and PMM access is still single-core.
+    memory_status.available_pages = unsafe { memory::available_pages() };
+
+    serial::write_raw("Udin OS (Rust) booting\n");
+    serial::write_raw("UBP v1 validated\n");
+    serial::write_raw("Kernel higher-half entry: ");
+    write_hex(info.kernel_virtual_entry);
+    serial::write_raw("\nKernel physical base: ");
+    write_hex(info.kernel_physical_base);
+    serial::write_raw("\nMemory map entries: ");
+    write_decimal(memory_summary.entry_count);
+    serial::write_raw("\nConventional memory regions: ");
+    write_decimal(memory_summary.conventional_region_count);
+    serial::write_raw("\nConventional memory: ");
+    write_decimal(memory_summary.conventional_bytes / (1024 * 1024));
+    serial::write_raw(" MiB");
+    serial::write_raw("\nPMM available frames: ");
+    write_decimal(memory_status.available_pages);
+    serial::write_raw("\nReclaimed UEFI boot-services frames: ");
+    write_decimal(memory_status.reclaimed_boot_services_pages);
+    serial::write_raw("\nPMM candidate pages without WB capability: ");
+    write_decimal(memory_status.pmm_candidate_pages_without_wb);
+    serial::write_raw(" (excluded)");
+    serial::write_raw("\nNXE: ");
+    serial::write_raw(if memory_status.nx_enabled {
+        "enabled"
+    } else {
+        "unsupported"
+    });
+    serial::write_raw("\nCR0.WP: enabled");
+    serial::write_raw("\nCR0.WP fault: verified");
+    serial::write_raw("\nHigher-half .text/.rodata read-only: verified");
+    serial::write_raw("\nHigher-half .data writable: verified");
+    serial::write_raw("\nHigher-half .data NX: ");
+    serial::write_raw(if memory_status.nx_enabled {
+        "verified"
+    } else {
+        "unsupported"
+    });
+    serial::write_raw("\nNX instruction fault: ");
+    serial::write_raw(if memory_status.nx_enabled {
+        "verified"
+    } else {
+        "unsupported"
+    });
+    serial::write_raw("\nHHDM 512 GiB direct map: verified");
+    serial::write_raw("\nVMM 1 GiB/2 MiB split: verified");
+    serial::write_raw("\nVMM 4 KiB mapping: verified");
+    serial::write_raw("\nVMM page-table allocation rollback: verified");
+    serial::write_raw("\nVMM mapping collision rollback: verified");
+    serial::write_raw("\nVMM guard-page reservation/fault: verified");
+    serial::write_raw("\nTSS RSP0/IST1-5 guarded stacks: installed; PF IST guard: verified");
+    if memory_status.framebuffer_mapped {
+        serial::write_raw("\nFramebuffer GOP: ");
+        write_decimal(info.framebuffer.width as u64);
+        serial::write_raw("x");
+        write_decimal(info.framebuffer.height as u64);
+        serial::write_raw(", stride ");
+        write_decimal(info.framebuffer.pixels_per_scan_line as u64);
+        serial::write_raw(", base ");
+        write_hex(info.framebuffer.base);
+        serial::write_raw(", size ");
+        write_decimal(info.framebuffer.size);
+        serial::write_raw(" bytes, format ");
+        write_decimal(u64::from(info.framebuffer.pixel_format));
+        serial::write_raw("\nFramebuffer initial UC aliases: verified");
+        serial::write_raw("\nFramebuffer cache policy: ");
+        serial::write_raw(if framebuffer_wc_enabled {
+            "WC (PAT aliases verified)"
+        } else if !framebuffer_wc_allowed {
+            "UC (overlaps non-prefetchable PCI BAR)"
+        } else {
+            "UC (WC not advertised or PAT unavailable)"
+        });
+        if let Some(reason) = framebuffer_render_error {
+            serial::write_raw("\nFramebuffer boot splash failed: ");
+            serial::write_raw(reason);
+        } else {
+            serial::write_raw("\nFramebuffer boot splash: rendered");
+        }
+        serial::write_raw("\n");
+    } else if info.flags & udin_ubp::UBP_FLAG_FRAMEBUFFER_UNSUPPORTED != 0 {
+        serial::write_raw("\nFramebuffer GOP: unavailable or unsupported mode\n");
+    } else {
+        serial::write_raw("\nFramebuffer GOP: unavailable\n");
+    }
+    let mut framebuffer_console_ready = false;
+    if memory_status.framebuffer_mapped {
+        // SAFETY: Memory initialization verified the UC HHDM mapping and interrupts remain disabled.
+        match unsafe { framebuffer::initialize_text_console(info.framebuffer) } {
+            Ok(()) => {
+                framebuffer_console_ready = true;
+                serial::write_raw("Framebuffer text console: ready\n");
+            }
+            Err(reason) => {
+                serial::write_raw("Framebuffer text console unavailable: ");
+                serial::write_raw(reason);
+                serial::write_raw("\n");
+            }
+        }
+    }
+    serial::write_raw("Kernel execution stack: 65536 bytes, guard page fault: verified\n");
+    // SAFETY: The stack was mapped and probed above; interrupts are disabled,
+    // and this callback enters the non-returning idle loop.
+    unsafe {
+        arch::call_on_stack(
+            stack_top,
+            u64::from(framebuffer_console_ready as u8),
+            idle_on_kernel_stack,
+        )
+    }
+}
+
+fn write_decimal(mut value: u64) {
+    let mut digits = [0u8; 20];
+    let mut length = 0usize;
+    if value == 0 {
+        digits[0] = b'0';
+        length = 1;
+    } else {
+        while value != 0 {
+            digits[length] = b'0' + (value % 10) as u8;
+            value /= 10;
+            length += 1;
+        }
+    }
+    let mut reversed = [0u8; 20];
+    for index in 0..length {
+        reversed[index] = digits[length - index - 1];
+    }
+    // SAFETY: length digits are initialized and within the 20-byte stack array.
+    let text = unsafe { core::str::from_utf8_unchecked(&reversed[..length]) };
+    serial::write_raw(text);
+}
+
+pub fn write_hex(value: u64) {
+    serial::write_raw("0x");
+    let mut digits = [0u8; 16];
+    for index in 0..16usize {
+        let digit = (value >> (60 - index * 4)) & 0xf;
+        digits[index] = match digit {
+            0..=9 => b'0' + digit as u8,
+            _ => b'a' + (digit - 10) as u8,
+        };
+    }
+    // SAFETY: digits contains exactly 16 initialized ASCII nibbles.
+    let text = unsafe { core::str::from_utf8_unchecked(&digits) };
+    serial::write_raw(text);
+}
+
+fn halt() -> ! {
+    loop {
+        // SAFETY: CLI and HLT place the bootstrap CPU in a deterministic idle state.
+        unsafe {
+            core::arch::asm!("cli", "hlt", options(nomem, nostack));
+        }
+    }
+}
+
+fn echo_console_byte(framebuffer_console_ready: &mut bool, byte: u8) {
+    if !*framebuffer_console_ready {
+        return;
+    }
+    // SAFETY: This helper runs on the sole console consumer with interrupts disabled.
+    if let Err(reason) = unsafe { framebuffer::write_console_byte(byte) } {
+        serial::write_raw("Framebuffer text console stopped: ");
+        serial::write_raw(reason);
+        serial::write_raw("\n");
+        *framebuffer_console_ready = false;
+    }
+}
+
+fn echo_console_text(framebuffer_console_ready: &mut bool, text: &str) {
+    for byte in text.bytes() {
+        echo_console_byte(framebuffer_console_ready, byte);
+    }
+}
+
+fn drain_tty_lines(
+    tty: &mut LineDiscipline<TTY_LINE_BYTES, TTY_QUEUE_LINES>,
+    output: &mut [u8; TTY_LINE_BYTES],
+    framebuffer_console_ready: &mut bool,
+) {
+    loop {
+        match tty.pop_line(output) {
+            Ok(Some(length)) => match core::str::from_utf8(&output[..length]) {
+                Ok(line) => shell::execute_line(line, framebuffer_console_ready),
+                Err(_) => serial::write_raw("TTY line submission contains invalid UTF-8\n"),
+            },
+            Ok(None) => return,
+            Err(LineQueueError::OutputTooSmall { required }) => {
+                serial::write_raw("TTY output buffer too small; required bytes: ");
+                write_decimal(required as u64);
+                serial::write_raw("\n");
+                return;
+            }
+        }
+    }
+}
+
+extern "C" fn idle_on_kernel_stack(framebuffer_console_ready: u64) -> ! {
+    // SAFETY: Execution is on the permanent higher-half stack, all boot-info
+    // and ACPI accesses are complete, and interrupts remain disabled.
+    if let Err(reason) = unsafe { memory::paging::remove_identity_map() } {
+        serial::write_raw("Udin OS (Rust): identity-map transition failed: ");
+        serial::write_raw(reason);
+        serial::write_raw("\n");
+        halt();
+    }
+    serial::write_raw("Identity map removed; HHDM/VMM access and non-present fault verified\n");
+    serial::write_raw("Kernel idle loop: running on allocated stack\n");
+    idle(framebuffer_console_ready != 0)
+}
+
+fn idle(mut framebuffer_console_ready: bool) -> ! {
+    let mut tty = LineDiscipline::<TTY_LINE_BYTES, TTY_QUEUE_LINES>::new();
+    let mut submitted_line = [0; TTY_LINE_BYTES];
+    loop {
+        // SAFETY: CLI prevents interrupt handlers from interleaving serial output.
+        unsafe {
+            core::arch::asm!("cli", options(nomem, nostack));
+        }
+        arch::drain_keyboard(|event| {
+            if event.pressed && framebuffer_console_ready {
+                let scroll_up = match event.key {
+                    KeyCode::PageUp => Some(true),
+                    KeyCode::PageDown => Some(false),
+                    _ => None,
+                };
+                if let Some(scroll_up) = scroll_up {
+                    // SAFETY: This callback runs on the sole console consumer with interrupts disabled.
+                    if let Err(reason) = unsafe { framebuffer::scroll_console(scroll_up) } {
+                        serial::write_raw("Framebuffer text console stopped: ");
+                        serial::write_raw(reason);
+                        serial::write_raw("\n");
+                        framebuffer_console_ready = false;
+                    }
+                }
+            }
+            if let Some(byte) = event.text {
+                match tty.feed(byte) {
+                    LineInputAction::Ignored => {}
+                    LineInputAction::Echo(byte) => {
+                        echo_console_byte(&mut framebuffer_console_ready, byte);
+                    }
+                    LineInputAction::Submitted => {
+                        echo_console_byte(&mut framebuffer_console_ready, b'\n');
+                        drain_tty_lines(
+                            &mut tty,
+                            &mut submitted_line,
+                            &mut framebuffer_console_ready,
+                        );
+                        echo_console_text(&mut framebuffer_console_ready, "> ");
+                    }
+                    LineInputAction::LineFull => {
+                        serial::write_raw("TTY input line full; maximum bytes: ");
+                        write_decimal(TTY_LINE_BYTES as u64);
+                        serial::write_raw("\n");
+                    }
+                    LineInputAction::QueueFull => {
+                        serial::write_raw("TTY submission queue full; edit line retained\n");
+                    }
+                }
+            }
+        });
+        arch::drain_mouse();
+        serial::drain_rx();
+        // SAFETY: STI;HLT atomically re-enables interrupts and sleeps until an IRQ.
+        unsafe {
+            core::arch::asm!("sti", "hlt", options(nomem, nostack));
+        }
+    }
+}
+
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    let _ = writeln!(serial::writer(), "PANIC: {}", info);
+    halt()
+}

@@ -1,0 +1,17 @@
+[package]
+name = "udin-kernel"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+udin-ubp = { path = "../shared/ubp" }
+udin-memory = { path = "../shared/memory" }
+udin-input = { path = "../shared/input" }
+udin-pci = { path = "../shared/pci" }
+udin-shell = { path = "../shared/shell" }
+udin-terminal = { path = "../shared/terminal" }
+
+[[bin]]
+name = "udin-kernel"
+path = "src/main.rs"

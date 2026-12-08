@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+  "shared/ubp",
+  "shared/memory",
+  "shared/input",
+  "shared/pci",
+  "shared/shell",
+  "shared/terminal",
+  "bootloader/udinboot",
+  "kernel",
+]
+default-members = ["shared/ubp"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
