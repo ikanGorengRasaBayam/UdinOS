@@ -37,7 +37,7 @@ pub(super) fn mask_all() {
 }
 
 pub(super) fn configure_pit() {
-    let divisor = 1_193_182u32 / 100;
+    let divisor = crate::time::PIT_TICK_DIVISOR;
     outb(PIT_COMMAND, 0x36);
     outb(PIT_CHANNEL_0, divisor as u8);
     outb(PIT_CHANNEL_0, (divisor >> 8) as u8);

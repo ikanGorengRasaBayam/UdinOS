@@ -4,7 +4,11 @@
 #![no_std]
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
+#![feature(alloc_error_handler)]
 
+extern crate alloc;
+
+use core::alloc::Layout;
 use core::fmt::Write;
 use udin_input::KeyCode;
 use udin_terminal::{LineDiscipline, LineInputAction, LineQueueError};
@@ -18,6 +22,8 @@ mod framebuffer;
 pub(crate) mod memory;
 mod serial;
 mod shell;
+mod sync;
+mod time;
 
 #[no_mangle]
 #[link_section = ".text._start"]
@@ -96,16 +102,16 @@ fn kmain(boot_info: *const UdinBootInfo) -> ! {
         halt();
     }
     // SAFETY: Boot is still single-core and interrupts remain disabled.
-    let framebuffer_wc_allowed = match unsafe { arch::initialize_pci(memory_map, info.framebuffer) }
-    {
-        Ok(allowed) => allowed,
-        Err(reason) => {
-            serial::write_raw("Udin OS (Rust): PCI MMIO initialization failed: ");
-            serial::write_raw(reason);
-            serial::write_raw("\n");
-            halt();
-        }
-    };
+    let framebuffer_wc_allowed =
+        match unsafe { arch::initialize_pci(info.rsdp_address, memory_map, info.framebuffer) } {
+            Ok(allowed) => allowed,
+            Err(reason) => {
+                serial::write_raw("Udin OS (Rust): PCI MMIO initialization failed: ");
+                serial::write_raw(reason);
+                serial::write_raw("\n");
+                halt();
+            }
+        };
     let framebuffer_wc_enabled = if memory_status.framebuffer_mapped && framebuffer_wc_allowed {
         // SAFETY: The framebuffer was mapped UC during memory initialization;
         // PCI setup is complete and boot remains serialized with interrupts off.
@@ -131,8 +137,13 @@ fn kmain(boot_info: *const UdinBootInfo) -> ! {
     } else {
         None
     };
-    arch::init_interrupts(info.rsdp_address);
-
+    arch::init_interrupts(info.rsdp_address, memory_status.nx_enabled);
+    // SAFETY: PMM/VMM and interrupt routing are initialized, APs remain parked,
+    // and interrupts are still disabled while the heap reserves its backing.
+    if unsafe { memory::heap::initialize(memory_status.nx_enabled) }.is_err() {
+        serial::write_raw("Udin OS (Rust): guarded kernel heap initialization failed\n");
+        halt();
+    }
     // SAFETY: Boot remains single-core with interrupts disabled; the IDT and
     // page-fault recovery path are already initialized.
     let stack = match unsafe {
@@ -310,6 +321,14 @@ fn halt() -> ! {
     }
 }
 
+#[alloc_error_handler]
+fn allocation_error(layout: Layout) -> ! {
+    serial::write_raw("Udin OS (Rust): allocation failed; requested bytes: ");
+    write_decimal(layout.size() as u64);
+    serial::write_raw("\n");
+    halt()
+}
+
 fn echo_console_byte(framebuffer_console_ready: &mut bool, byte: u8) {
     if !*framebuffer_console_ready {
         return;
@@ -361,17 +380,96 @@ extern "C" fn idle_on_kernel_stack(framebuffer_console_ready: u64) -> ! {
         halt();
     }
     serial::write_raw("Identity map removed; HHDM/VMM access and non-present fault verified\n");
+    arch::prepare_ap_trampoline();
+    // SAFETY: The BSP owns this dynamic stack slot before AP startup, after all
+    // fixed AP stack slots have been assigned.
+    if let Err(reason) =
+        unsafe { memory::stack::verify_dynamic_allocator(memory::paging::nx_enabled()) }
+    {
+        serial::write_raw("Udin OS (Rust): dynamic kernel-stack probe failed: ");
+        serial::write_raw(reason);
+        serial::write_raw("\n");
+        halt();
+    }
+    serial::write_raw(
+        "Dynamic KernelStack: guard #PF, bottom/top access, and aligned top verified\n",
+    );
     serial::write_raw("Kernel idle loop: running on allocated stack\n");
+    if sync::verify_interrupt_spin_lock() {
+        serial::write_raw("IRQ spinlock IF/RAII probe: verified\n");
+    } else {
+        serial::write_raw("Udin OS (Rust): IRQ spinlock IF/RAII probe failed\n");
+        halt();
+    }
+    if sync::verify_lock_hierarchy() {
+        serial::write_raw("Memory lock hierarchy KStack->Heap->VMM->PMM: verified\n");
+    } else {
+        serial::write_raw("Udin OS (Rust): memory lock hierarchy probe failed\n");
+        halt();
+    }
     idle(framebuffer_console_ready != 0)
 }
 
 fn idle(mut framebuffer_console_ready: bool) -> ! {
     let mut tty = LineDiscipline::<TTY_LINE_BYTES, TTY_QUEUE_LINES>::new();
     let mut submitted_line = [0; TTY_LINE_BYTES];
+    let mut monotonic_clock_reported = false;
+    let mut self_ipi_probe_queued = false;
+    let mut self_ipi_probe_reported = false;
+    let mut self_ipi_probe_deadline = 0;
+    let mut smp_start_reported = false;
     loop {
         // SAFETY: CLI prevents interrupt handlers from interleaving serial output.
         unsafe {
             core::arch::asm!("cli", options(nomem, nostack));
+        }
+        let clock = time::monotonic_snapshot();
+        if !smp_start_reported && clock.pit_ticks >= 10 {
+            smp_start_reported = true;
+            if let Err(reason) = arch::start_application_processors() {
+                serial::write_raw("SMP startup incomplete; APs remain parked: ");
+                serial::write_raw(reason);
+                serial::write_raw("\n");
+            }
+        }
+        if !self_ipi_probe_queued && !self_ipi_probe_reported {
+            match arch::queue_self_ipi_probe() {
+                Ok(true) => {
+                    self_ipi_probe_queued = true;
+                    self_ipi_probe_deadline = clock.pit_ticks.saturating_add(100);
+                }
+                Ok(false) => {
+                    self_ipi_probe_reported = true;
+                    serial::write_raw("Local APIC self-IPI: skipped (PIC fallback)\n");
+                }
+                Err(reason) => {
+                    self_ipi_probe_reported = true;
+                    serial::write_raw("Local APIC self-IPI: failed to queue: ");
+                    serial::write_raw(reason);
+                    serial::write_raw("\n");
+                }
+            }
+        }
+        if self_ipi_probe_queued && !self_ipi_probe_reported {
+            let delivered = arch::self_ipi_probe_count();
+            if delivered == 1 {
+                self_ipi_probe_reported = true;
+                serial::write_raw("Local APIC self-IPI: delivered exactly once\n");
+            } else if delivered > 1 {
+                self_ipi_probe_reported = true;
+                serial::write_raw("Local APIC self-IPI: failed (duplicate delivery)\n");
+            } else if clock.pit_ticks >= self_ipi_probe_deadline {
+                self_ipi_probe_reported = true;
+                serial::write_raw("Local APIC self-IPI: failed (delivery timeout)\n");
+            }
+        }
+        if !monotonic_clock_reported && clock.pit_ticks >= 100 {
+            serial::write_raw("Monotonic PIT clock: ");
+            write_decimal(clock.pit_ticks);
+            serial::write_raw(" ticks, uptime ");
+            write_decimal(clock.milliseconds);
+            serial::write_raw(" ms\n");
+            monotonic_clock_reported = true;
         }
         arch::drain_keyboard(|event| {
             if event.pressed && framebuffer_console_ready {

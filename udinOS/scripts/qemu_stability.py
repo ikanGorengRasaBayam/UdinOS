@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import re
 import select
 import signal
 import socket
@@ -11,6 +12,31 @@ import subprocess
 import tempfile
 import time
 from collections import Counter
+
+PIT_INPUT_FREQUENCY_HZ = 1_193_182
+PIT_TICK_DIVISOR = PIT_INPUT_FREQUENCY_HZ // 100
+
+
+def uptime_samples(data):
+    return [
+        (int(milliseconds), int(ticks))
+        for milliseconds, ticks in re.findall(
+            rb"Uptime: ([0-9]+) ms \(([0-9]+) PIT ticks\)", data
+        )
+    ]
+
+
+def wait_for_uptime_samples(serial, count, timeout=5):
+    deadline = time.monotonic() + timeout
+    while len(uptime_samples(serial.data)) < count and time.monotonic() < deadline:
+        serial.drain()
+        time.sleep(0.04)
+    if len(uptime_samples(serial.data)) < count:
+        raise AssertionError(f"uptime built-in did not produce {count} complete sample(s)")
+
+
+def expected_uptime_milliseconds(ticks):
+    return ticks * PIT_TICK_DIVISOR * 1000 // PIT_INPUT_FREQUENCY_HZ
 
 
 class QmpClient:
@@ -169,6 +195,15 @@ def run_profile(name, image, ovmf_code, ovmf_vars):
         ]
         if name == "pic-no-nx":
             command.extend(["-cpu", "qemu64,-apic,-nx"])
+        elif name in ("apic-multi", "apic-max-smp"):
+            command.extend(["-smp", "4" if name == "apic-multi" else "8"])
+        if name != "pic-no-nx":
+            command.extend(
+                [
+                    "-device",
+                    "pcie-root-port,id=udin-root-port,bus=pcie.0,addr=3.0,chassis=3,slot=3",
+                ]
+            )
         command.extend(
             [
                 "-drive",
@@ -200,7 +235,135 @@ def run_profile(name, image, ovmf_code, ovmf_vars):
             serial = SerialCapture(serial_path)
 
             serial.wait_for("UBP v1 validated", timeout=30)
+            serial.wait_for(
+                "Dynamic KernelStack: guard #PF, bottom/top access, and aligned top verified",
+                timeout=5,
+            )
+            serial.wait_for(
+                "Kernel heap self-test: slab, alignment, guard page, fragmentation, OOM, double-free, alloc collections verified",
+                timeout=5,
+            )
             serial.wait_for("PCI scan:", timeout=5)
+            serial.wait_for("PCI capabilities:", timeout=5)
+            capability_match = re.search(
+                rb"PCI capabilities: ([0-9]+) lists, ([0-9]+) MSI-capable functions, "
+                rb"([0-9]+) MSI-X-capable functions, ([0-9]+) entries, "
+                rb"([0-9]+) malformed capability metadata; read-only, "
+                rb"kernel does not enable interrupts",
+                serial.data,
+            )
+            function_match = re.search(rb"PCI scan: ([0-9]+) functions", serial.data)
+            if capability_match is None or function_match is None:
+                raise AssertionError("PCI capability summary marker is malformed")
+            lists, msi_functions, msix_functions, entries, malformed = map(int, capability_match.groups())
+            functions = int(function_match.group(1))
+            if (
+                lists > functions
+                or msi_functions > lists
+                or msix_functions > lists
+                or entries > lists * 48
+                or malformed != 0
+            ):
+                raise AssertionError("PCI capability enumeration violated its bounds")
+            serial.wait_for("PCIe extended capabilities:", timeout=5)
+            extended_match = re.search(
+                rb"PCIe extended capabilities: ([0-9]+) MCFG allocations, "
+                rb"([0-9]+) ECAM pages, ([0-9]+) PCIe functions, "
+                rb"([0-9]+) entries, ([0-9]+) malformed lists, "
+                rb"([0-9]+) unavailable functions; read-only",
+                serial.data,
+            )
+            if extended_match is None:
+                raise AssertionError("PCIe ECAM summary marker is malformed")
+            mcfg_allocations, ecam_pages, pcie_functions, ext_entries, ext_malformed, ecam_unavailable = map(
+                int, extended_match.groups()
+            )
+            if (
+                mcfg_allocations == 0
+                or (name != "pic-no-nx" and ecam_pages == 0)
+                or (name != "pic-no-nx" and ext_entries != 2)
+                or (name == "pic-no-nx" and ecam_pages != 0)
+                or pcie_functions != ecam_pages
+                or ext_malformed != 0
+                or ecam_unavailable != 0
+                or ext_entries > pcie_functions * 960
+            ):
+                ecam_diagnostics = b"; ".join(
+                    line
+                    for line in serial.data.splitlines()
+                    if line.startswith(
+                        (b"PCIe ECAM unavailable", b"PCIe ECAM UEFI descriptor:")
+                    )
+                )
+                raise AssertionError(
+                    "PCIe ECAM/extended-capability scan failed its bounds: "
+                    f"MCFG={mcfg_allocations}, pages={ecam_pages}, "
+                    f"PCIe functions={pcie_functions}, entries={ext_entries}, "
+                    f"malformed={ext_malformed}, unavailable={ecam_unavailable}; "
+                    f"diagnostics={ecam_diagnostics.decode(errors='replace')}"
+                )
+            extended_records = re.findall(
+                rb"PCIe extended capability [0-9a-f]{2}:[0-9a-f]{2}\.[0-7]: "
+                rb"id=0x([0-9a-f]{16}), version=([0-9]+), "
+                rb"offset=0x([0-9a-f]{16})",
+                serial.data,
+            )
+            if len(extended_records) != ext_entries:
+                raise AssertionError(
+                    "PCIe extended-capability detail count does not match the inventory"
+                )
+            for capability_id_raw, version_raw, offset_raw in extended_records:
+                capability_id = int(capability_id_raw, 16)
+                version = int(version_raw)
+                offset = int(offset_raw, 16)
+                if (
+                    not 1 <= capability_id < 0xffff
+                    or not 1 <= version <= 15
+                    or not 0x100 <= offset <= 0xffc
+                    or offset % 4 != 0
+                ):
+                    raise AssertionError("PCIe extended-capability detail is malformed")
+            msi_records = re.findall(
+                rb"PCI MSI [0-9a-f]{2}:[0-9a-f]{2}\.[0-7]: enabled=(?:yes|no), "
+                rb"max-messages=([0-9]+), enabled-messages=([0-9]+), "
+                rb"address-bits=(32|64), per-vector-masking=(?:yes|no)",
+                serial.data,
+            )
+            if len(msi_records) != msi_functions:
+                raise AssertionError("PCI MSI metadata count does not match the inventory")
+            for max_messages_raw, enabled_messages_raw, _ in msi_records:
+                max_messages = int(max_messages_raw)
+                enabled_messages = int(enabled_messages_raw)
+                if (
+                    max_messages not in (1, 2, 4, 8, 16, 32)
+                    or enabled_messages not in (1, 2, 4, 8, 16, 32)
+                    or enabled_messages > max_messages
+                ):
+                    raise AssertionError("PCI MSI message counts are malformed")
+            msix_records = re.findall(
+                rb"PCI MSI-X [0-9a-f]{2}:[0-9a-f]{2}\.[0-7]: "
+                rb"enabled=(?:yes|no), function-masked=(?:yes|no), "
+                rb"table-entries=([0-9]+), table-bar=([0-9]+), "
+                rb"table-offset=0x([0-9a-f]{16}), pba-bar=([0-9]+), "
+                rb"pba-offset=0x([0-9a-f]{16})",
+                serial.data,
+            )
+            if len(msix_records) != msix_functions:
+                raise AssertionError("PCI MSI-X metadata count does not match the inventory")
+            for table_entries_raw, table_bar_raw, table_offset_raw, pba_bar_raw, pba_offset_raw in msix_records:
+                table_entries = int(table_entries_raw)
+                table_bar = int(table_bar_raw)
+                table_offset = int(table_offset_raw, 16)
+                pba_bar = int(pba_bar_raw)
+                pba_offset = int(pba_offset_raw, 16)
+                if (
+                    not 1 <= table_entries <= 2048
+                    or not 0 <= table_bar <= 5
+                    or not 0 <= pba_bar <= 5
+                    or table_offset % 8 != 0
+                    or pba_offset % 8 != 0
+                ):
+                    raise AssertionError("PCI MSI-X metadata is malformed")
             serial.wait_for("Framebuffer boot splash: rendered", timeout=5)
             serial.wait_for("Kernel idle loop: running on allocated stack", timeout=5)
             serial.wait_for("RTC periodic IRQ8 delivered 4 ticks", timeout=10)
@@ -208,6 +371,7 @@ def run_profile(name, image, ovmf_code, ovmf_vars):
                 "UEFI reserved-memory cache policy:",
                 "UEFI ACPI cache policy:",
                 "UEFI runtime-memory cache policy:",
+                "Synthetic cache policy transition: PMM frame WB->UC->WB verified on both aliases",
                 "VMM unusable-range alias removal/restoration: verified",
                 "CR0.WP fault: verified",
                 "Higher-half .text/.rodata read-only: verified",
@@ -218,24 +382,95 @@ def run_profile(name, image, ovmf_code, ovmf_vars):
                 "VMM mapping collision rollback: verified",
                 "VMM guard-page reservation/fault: verified",
                 "TSS RSP0/IST1-5 guarded stacks: installed; PF IST guard: verified",
+                "Bootstrap CPU-local GS base/range checks: verified",
                 "Framebuffer initial UC aliases: verified",
                 "Framebuffer text console: ready",
                 "Identity map removed; HHDM/VMM access and non-present fault verified",
+                "IRQ spinlock IF/RAII probe: verified",
+                "Memory lock hierarchy KStack->Heap->VMM->PMM: verified",
             ):
                 serial.wait_for(marker)
-            if name == "apic-nx":
+            if name != "pic-no-nx":
+                serial.wait_for("Local APIC processor identity validation: verified")
+                serial.wait_for("Local APIC topology: ", timeout=5)
+                topology_match = re.search(
+                    rb"Local APIC topology: ([0-9]+) enabled, BSP APIC ID: ([0-9]+)",
+                    serial.data,
+                )
+                expected_processors = {
+                    "apic-nx": 1,
+                    "apic-multi": 4,
+                    "apic-max-smp": 8,
+                }[name]
+                if topology_match is None:
+                    raise AssertionError("local APIC topology marker is malformed")
+                enabled_processors, bsp_apic_id = map(int, topology_match.groups())
+                if enabled_processors != expected_processors or bsp_apic_id > 255:
+                    raise AssertionError(
+                        "MADT processor inventory does not match the QEMU profile"
+                    )
+                if name in ("apic-multi", "apic-max-smp"):
+                    serial.wait_for(
+                        f"SMP: {expected_processors} CPUs online; cross-CPU IPI verified",
+                        timeout=10,
+                    )
+                    serial.wait_for("SMP memory allocator stress:", timeout=10)
+                    stress_match = re.search(
+                        rb"SMP memory allocator stress: ([0-9]+) APs passed "
+                        rb"([0-9]+) concurrent Box/Vec/KernelStack cycles",
+                        serial.data,
+                    )
+                    if stress_match is None or tuple(map(int, stress_match.groups())) != (
+                        expected_processors - 1,
+                        32,
+                    ):
+                        raise AssertionError("AP memory allocator stress marker is invalid")
+                    online_aps = serial.data.count(b"SMP AP startup: AP online")
+                    expected_aps = expected_processors - 1
+                    if online_aps != expected_aps:
+                        raise AssertionError(
+                            f"expected {expected_aps} APs online, observed {online_aps}"
+                        )
+                else:
+                    serial.wait_for("SMP startup: skipped (no enabled APs)")
+            else:
+                serial.wait_for("SMP startup: skipped (APIC unavailable)")
+            serial.wait_for("Monotonic PIT clock: ", timeout=10)
+            clock_match = re.search(
+                rb"Monotonic PIT clock: ([0-9]+) ticks, uptime ([0-9]+) ms",
+                serial.data,
+            )
+            if clock_match is None:
+                raise AssertionError("monotonic PIT boot marker is malformed")
+            boot_ticks, boot_uptime = map(int, clock_match.groups())
+            if (
+                boot_ticks < 100
+                or boot_uptime != expected_uptime_milliseconds(boot_ticks)
+            ):
+                raise AssertionError("monotonic PIT boot time conversion is incorrect")
+            if name != "pic-no-nx":
+                serial.wait_for("Local APIC self-IPI: delivered exactly once")
                 serial.wait_for("NX instruction fault: verified")
                 serial.wait_for("Local APIC/IOAPIC MMIO UC aliases verified")
                 serial.wait_for("Local APIC timer reached 100 periodic ticks", timeout=10)
                 serial.wait_for("IOAPIC timer IRQ0 delivered")
                 serial.wait_for("NXE: enabled")
             else:
+                serial.wait_for("Local APIC self-IPI: skipped (PIC fallback)")
                 serial.wait_for("APIC unavailable; using legacy PIC:")
                 serial.wait_for("PIC timer IRQ0 delivered")
                 serial.wait_for("NXE: unsupported")
                 serial.wait_for("NX instruction fault: unsupported")
             serial.wait_for("PS/2 mouse IRQ12 enabled")
             print(f"[{name}] boot, memory, PCI, framebuffer, timers: PASS")
+            print(
+                f"[{name}] PCI capabilities: {lists} lists, {entries} entries, "
+                f"MSI {msi_functions}, MSI-X {msix_functions}, malformed {malformed}: PASS"
+            )
+            print(
+                f"[{name}] PCIe extended capabilities: {mcfg_allocations} MCFG, "
+                f"{ecam_pages} ECAM pages, {ext_entries} entries: PASS"
+            )
 
             serial.socket.sendall(b"\x5a")
             serial.wait_for("COM1 RX: 0x000000000000005a")
@@ -257,6 +492,21 @@ def run_profile(name, image, ovmf_code, ovmf_vars):
             serial.wait_for("Built-in commands:")
             submit_line(qmp, serial, "mem")
             serial.wait_for("PMM free frames:")
+            submit_line(qmp, serial, "uptime")
+            wait_for_uptime_samples(serial, 1)
+            samples = uptime_samples(serial.data)
+            first_uptime = samples[-1]
+            if first_uptime[0] != expected_uptime_milliseconds(first_uptime[1]):
+                raise AssertionError("uptime built-in conversion is incorrect")
+            time.sleep(0.05)
+            submit_line(qmp, serial, "uptime")
+            wait_for_uptime_samples(serial, 2)
+            samples = uptime_samples(serial.data)
+            second_uptime = samples[-1]
+            if second_uptime[0] != expected_uptime_milliseconds(second_uptime[1]):
+                raise AssertionError("second uptime conversion is incorrect")
+            if second_uptime[0] <= first_uptime[0] or second_uptime[1] <= first_uptime[1]:
+                raise AssertionError("monotonic uptime did not advance")
             submit_line(qmp, serial, "notacommand")
             serial.wait_for("Unknown command. Run")
             submit_line(qmp, serial, "help x")
@@ -290,11 +540,13 @@ def run_profile(name, image, ovmf_code, ovmf_vars):
                 )
             submit_line(qmp, serial, "help")
             serial.wait_for("Built-in commands:", count=help_count + 2)
-            print(f"[{name}] keyboard, TTY commands/editing, clear rendering: PASS")
+            print(
+                f"[{name}] keyboard, TTY commands/editing, uptime, clear rendering: PASS"
+            )
 
             for _ in range(132):
-                key(qmp, serial, "x", delay=0.03)
-            serial.wait_for("TTY input line full; maximum bytes: 128", timeout=8)
+                key(qmp, serial, "x", delay=0.06)
+            serial.wait_for("TTY input line full; maximum bytes: 128", timeout=15)
             if serial.data.count(b"TTY input line full; maximum bytes: 128") != 1:
                 raise AssertionError("TTY overflow should be reported exactly once")
             key(qmp, serial, "ret")
@@ -340,7 +592,7 @@ def main():
     parser.add_argument("--ovmf-code", required=True)
     parser.add_argument("--ovmf-vars", required=True)
     arguments = parser.parse_args()
-    for profile in ("apic-nx", "pic-no-nx"):
+    for profile in ("apic-nx", "apic-multi", "apic-max-smp", "pic-no-nx"):
         run_profile(
             profile,
             arguments.image,

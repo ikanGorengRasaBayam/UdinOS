@@ -16,6 +16,15 @@ const LAPIC_LVT_LINT1: u64 = 0x360;
 const LAPIC_TIMER_DIVIDE: u64 = 0x3e0;
 const LAPIC_TIMER_INITIAL_COUNT: u64 = 0x380;
 const LAPIC_TIMER_CURRENT_COUNT: u64 = 0x390;
+const LAPIC_ICR_LOW: u64 = 0x300;
+const LAPIC_ICR_HIGH: u64 = 0x310;
+const LAPIC_ICR_DELIVERY_PENDING: u32 = 1 << 12;
+const APIC_DELIVERY_INIT: u32 = 5 << 8;
+const APIC_DELIVERY_STARTUP: u32 = 6 << 8;
+const APIC_LEVEL_ASSERT: u32 = 1 << 14;
+const APIC_TRIGGER_LEVEL: u32 = 1 << 15;
+const LAPIC_ICR_SELF_SHORTHAND: u32 = 1 << 18;
+const SELF_IPI_DELIVERY_POLL_LIMIT: usize = 100_000;
 const IOAPIC_SELECT: u64 = 0;
 const IOAPIC_WINDOW: u64 = 0x10;
 const IOAPIC_VERSION: u8 = 1;
@@ -29,20 +38,31 @@ const LAPIC_TIMER_VECTOR: u8 = 66;
 const APIC_SERIAL_VECTOR: u8 = 67;
 const APIC_RTC_VECTOR: u8 = 68;
 const APIC_MOUSE_VECTOR: u8 = 69;
+pub(super) const SELF_IPI_VECTOR: u8 = 70;
+pub(super) const CROSS_CPU_IPI_VECTOR: u8 = 71;
 const APIC_SPURIOUS_VECTOR: u8 = 255;
 const LAPIC_TIMER_PERIODIC: u32 = 1 << 17;
 const MAX_IOAPICS: usize = 8;
 const MAX_PROCESSORS: usize = 256;
 const MAX_LOCAL_NMIS: usize = 32;
+const ICR_DELIVERY_POLL_LIMIT: usize = 100_000;
 const MAX_ACPI_TABLE_SIZE: usize = 1024 * 1024;
 const HHDM_PHYSICAL_LIMIT: u64 = 1 << 39;
 const CALIBRATION_INTERVALS: u32 = 100;
 
 static LAPIC_BASE: AtomicU64 = AtomicU64::new(0);
+static LAPIC_PHYSICAL_BASE: AtomicU64 = AtomicU64::new(0);
 static CALIBRATION_TICKS: AtomicU32 = AtomicU32::new(0);
 static CALIBRATION_START_COUNT: AtomicU32 = AtomicU32::new(0);
 static LAPIC_TIMER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LAPIC_TIMER_TICKS: AtomicU64 = AtomicU64::new(0);
+static SELF_IPI_COUNT: AtomicU64 = AtomicU64::new(0);
+static PROCESSOR_UIDS: [AtomicU32; MAX_PROCESSORS] = [const { AtomicU32::new(0) }; MAX_PROCESSORS];
+static PROCESSOR_IDS: [AtomicU32; MAX_PROCESSORS] = [const { AtomicU32::new(0) }; MAX_PROCESSORS];
+static PROCESSOR_COUNT: AtomicU32 = AtomicU32::new(0);
+static LOCAL_NMI_ROUTES: [AtomicU32; MAX_LOCAL_NMIS] =
+    [const { AtomicU32::new(0) }; MAX_LOCAL_NMIS];
+static LOCAL_NMI_ROUTE_COUNT: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Copy)]
 struct IoApic {
@@ -63,10 +83,15 @@ impl IoApic {
 struct Processor {
     uid: u8,
     apic_id: u8,
+    enabled: bool,
 }
 
 impl Processor {
-    const EMPTY: Self = Self { uid: 0, apic_id: 0 };
+    const EMPTY: Self = Self {
+        uid: 0,
+        apic_id: 0,
+        enabled: false,
+    };
 }
 
 #[derive(Clone, Copy)]
@@ -112,6 +137,10 @@ pub(super) fn initialize(
     if !cpu_has_apic() {
         return Err("CPU does not advertise xAPIC support");
     }
+    if !verify_processor_entry_validation() {
+        return Err("local APIC processor entry validator self-test failed");
+    }
+    crate::serial::write_raw("Local APIC processor identity validation: verified\n");
 
     let mut topology = parse_topology(rsdp_address)?;
     for ioapic in &mut topology.ioapics[..topology.ioapic_count] {
@@ -233,12 +262,29 @@ pub(super) fn initialize(
     let lapic_address = crate::memory::paging::physical_to_virtual(lapic_physical_address)
         .ok_or("MADT local APIC address is outside the HHDM")?;
     crate::serial::write_raw("Local APIC/IOAPIC MMIO UC aliases verified\n");
-    let mut apic_base = read_msr(IA32_APIC_BASE);
-    if apic_base & APIC_X2APIC_ENABLE != 0 {
+    let original_apic_base = read_msr(IA32_APIC_BASE);
+    if original_apic_base & APIC_X2APIC_ENABLE != 0 {
         return Err("x2APIC mode is not supported by this interrupt controller");
     }
-    apic_base = (apic_base & !APIC_BASE_ADDRESS_MASK) | lapic_physical_address | APIC_GLOBAL_ENABLE;
-    write_msr(IA32_APIC_BASE, apic_base);
+    let enabled_apic_base = (original_apic_base & !APIC_BASE_ADDRESS_MASK)
+        | lapic_physical_address
+        | APIC_GLOBAL_ENABLE;
+    write_msr(IA32_APIC_BASE, enabled_apic_base);
+
+    let apic_id = (lapic_read(lapic_address, 0x20) >> 24) & 0xff;
+    let Some(bsp_processor) = topology.processors[..topology.processor_count]
+        .iter()
+        .find(|processor| u32::from(processor.apic_id) == apic_id)
+    else {
+        write_msr(IA32_APIC_BASE, original_apic_base);
+        return Err("MADT does not list the bootstrap local APIC");
+    };
+    if !bsp_processor.enabled {
+        write_msr(IA32_APIC_BASE, original_apic_base);
+        return Err("MADT does not list the bootstrap local APIC as enabled");
+    }
+    let bsp_processor_uid = bsp_processor.uid;
+    cache_boot_topology(&topology, apic_id as u8, bsp_processor_uid);
 
     lapic_write(lapic_address, LAPIC_TPR, 0);
     lapic_write(lapic_address, LAPIC_LVT_TIMER, IOAPIC_MASKED);
@@ -248,8 +294,11 @@ pub(super) fn initialize(
         LAPIC_SVR,
         (svr & !0xff) | u32::from(APIC_SPURIOUS_VECTOR) | (1 << 8),
     );
-    let apic_id = (lapic_read(lapic_address, 0x20) >> 24) & 0xff;
-    configure_local_nmis(&topology, apic_id as u8, lapic_address);
+    configure_local_nmis_for_uid(
+        Some(bsp_processor_uid),
+        &topology.local_nmis[..topology.local_nmi_count],
+        lapic_address,
+    );
 
     for ioapic in &topology.ioapics[..topology.ioapic_count] {
         for index in 0..ioapic.redirection_count {
@@ -263,6 +312,7 @@ pub(super) fn initialize(
     crate::arch::pic::configure_pit();
     route_legacy_interrupts_to_apic();
     LAPIC_BASE.store(lapic_address, Ordering::Release);
+    LAPIC_PHYSICAL_BASE.store(lapic_physical_address, Ordering::Release);
     CALIBRATION_TICKS.store(0, Ordering::Relaxed);
     LAPIC_TIMER_ACTIVE.store(false, Ordering::Relaxed);
     LAPIC_TIMER_TICKS.store(0, Ordering::Relaxed);
@@ -311,6 +361,15 @@ pub(super) fn initialize(
         );
     }
 
+    let enabled_processor_count = topology.processors[..topology.processor_count]
+        .iter()
+        .filter(|processor| processor.enabled)
+        .count();
+    crate::serial::write_raw("Local APIC topology: ");
+    crate::write_decimal(enabled_processor_count as u64);
+    crate::serial::write_raw(" enabled, BSP APIC ID: ");
+    crate::write_decimal(u64::from(apic_id));
+    crate::serial::write_raw("\n");
     crate::serial::write_raw("Local APIC/IOAPIC routing enabled\n");
     Ok(())
 }
@@ -320,6 +379,11 @@ pub(super) fn eoi() {
     if base != 0 {
         lapic_write(base, LAPIC_EOI, 0);
     }
+}
+
+pub(super) fn current_apic_id() -> Option<u32> {
+    let base = LAPIC_BASE.load(Ordering::Acquire);
+    (base != 0).then(|| lapic_read(base, 0x20) >> 24)
 }
 
 pub(super) fn pit_tick() {
@@ -376,6 +440,138 @@ pub(super) fn timer_interrupt() {
             crate::serial::write_raw("Local APIC timer reached 100 periodic ticks\n");
         }
     }
+}
+
+pub(super) fn queue_self_ipi_probe() -> Result<bool, &'static str> {
+    let base = LAPIC_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return Ok(false);
+    }
+
+    for _ in 0..SELF_IPI_DELIVERY_POLL_LIMIT {
+        if lapic_read(base, LAPIC_ICR_LOW) & LAPIC_ICR_DELIVERY_PENDING == 0 {
+            SELF_IPI_COUNT.store(0, Ordering::Relaxed);
+            lapic_write(base, LAPIC_ICR_HIGH, 0);
+            lapic_write(
+                base,
+                LAPIC_ICR_LOW,
+                u32::from(SELF_IPI_VECTOR) | LAPIC_ICR_SELF_SHORTHAND,
+            );
+            return Ok(true);
+        }
+        core::hint::spin_loop();
+    }
+
+    Err("local APIC ICR remained busy")
+}
+
+pub(super) fn self_ipi_count() -> u64 {
+    SELF_IPI_COUNT.load(Ordering::Acquire)
+}
+
+pub(super) fn self_ipi_interrupt() {
+    SELF_IPI_COUNT.fetch_add(1, Ordering::Release);
+}
+
+pub(super) fn processor_count() -> usize {
+    PROCESSOR_COUNT.load(Ordering::Acquire) as usize
+}
+
+pub(super) fn processor_identity(logical_id: usize) -> Option<(u8, u8)> {
+    if logical_id >= processor_count() {
+        return None;
+    }
+    Some((
+        PROCESSOR_UIDS[logical_id].load(Ordering::Relaxed) as u8,
+        PROCESSOR_IDS[logical_id].load(Ordering::Relaxed) as u8,
+    ))
+}
+
+pub(super) fn initialize_application_processor(
+    processor_uid: u8,
+    expected_apic_id: u8,
+) -> Result<(), &'static str> {
+    let physical_base = LAPIC_PHYSICAL_BASE.load(Ordering::Acquire);
+    let virtual_base = LAPIC_BASE.load(Ordering::Acquire);
+    if physical_base == 0 || virtual_base == 0 {
+        return Err("bootstrap local APIC mapping is unavailable");
+    }
+
+    let original_apic_base = read_msr(IA32_APIC_BASE);
+    if original_apic_base & APIC_X2APIC_ENABLE != 0 {
+        return Err("application processor entered with x2APIC enabled");
+    }
+    let enabled_apic_base =
+        (original_apic_base & !APIC_BASE_ADDRESS_MASK) | physical_base | APIC_GLOBAL_ENABLE;
+    write_msr(IA32_APIC_BASE, enabled_apic_base);
+
+    let actual_apic_id = (lapic_read(virtual_base, 0x20) >> 24) as u8;
+    if actual_apic_id != expected_apic_id {
+        write_msr(IA32_APIC_BASE, original_apic_base);
+        return Err("application processor APIC ID does not match MADT");
+    }
+
+    lapic_write(virtual_base, LAPIC_TPR, 0);
+    lapic_write(virtual_base, LAPIC_LVT_TIMER, IOAPIC_MASKED);
+    let svr = lapic_read(virtual_base, LAPIC_SVR);
+    lapic_write(
+        virtual_base,
+        LAPIC_SVR,
+        (svr & !0xff) | u32::from(APIC_SPURIOUS_VECTOR) | (1 << 8),
+    );
+
+    let count = LOCAL_NMI_ROUTE_COUNT.load(Ordering::Acquire) as usize;
+    let mut routes = [LocalApicNmi::EMPTY; MAX_LOCAL_NMIS];
+    for (index, route) in routes.iter_mut().take(count).enumerate() {
+        let packed = LOCAL_NMI_ROUTES[index].load(Ordering::Relaxed);
+        *route = LocalApicNmi {
+            processor_uid: packed as u8,
+            flags: (packed >> 8) as u16,
+            lint: (packed >> 24) as u8,
+        };
+    }
+    configure_local_nmis_for_uid(Some(processor_uid), &routes[..count], virtual_base);
+    Ok(())
+}
+
+pub(super) fn send_init_assert(apic_id: u8) -> Result<(), &'static str> {
+    send_ipi(
+        apic_id,
+        APIC_DELIVERY_INIT | APIC_LEVEL_ASSERT | APIC_TRIGGER_LEVEL,
+    )
+}
+
+pub(super) fn send_init_deassert(apic_id: u8) -> Result<(), &'static str> {
+    send_ipi(apic_id, APIC_DELIVERY_INIT | APIC_TRIGGER_LEVEL)
+}
+
+pub(super) fn send_startup(apic_id: u8, vector: u8) -> Result<(), &'static str> {
+    send_ipi(apic_id, APIC_DELIVERY_STARTUP | u32::from(vector))
+}
+
+pub(super) fn send_fixed_ipi(apic_id: u8, vector: u8) -> Result<(), &'static str> {
+    send_ipi(apic_id, u32::from(vector))
+}
+
+fn send_ipi(apic_id: u8, command: u32) -> Result<(), &'static str> {
+    let base = LAPIC_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return Err("local APIC is not initialized");
+    }
+    wait_for_icr_idle(base)?;
+    lapic_write(base, LAPIC_ICR_HIGH, u32::from(apic_id) << 24);
+    lapic_write(base, LAPIC_ICR_LOW, command);
+    wait_for_icr_idle(base)
+}
+
+fn wait_for_icr_idle(base: u64) -> Result<(), &'static str> {
+    for _ in 0..ICR_DELIVERY_POLL_LIMIT {
+        if lapic_read(base, LAPIC_ICR_LOW) & LAPIC_ICR_DELIVERY_PENDING == 0 {
+            return Ok(());
+        }
+        core::hint::spin_loop();
+    }
+    Err("local APIC ICR remained busy")
 }
 
 pub(super) fn route_legacy_interrupts_to_pic() {
@@ -468,16 +664,27 @@ fn parse_topology(rsdp_address: u64) -> Result<Topology, &'static str> {
                     return Err("truncated MADT local APIC processor entry");
                 }
                 let flags = read_u32(entry + 4);
-                if flags & 3 != 0 {
-                    if topology.processor_count == MAX_PROCESSORS {
-                        return Err("too many local APIC processors in MADT");
-                    }
-                    topology.processors[topology.processor_count] = Processor {
-                        uid: read_u8(entry + 2),
-                        apic_id: read_u8(entry + 3),
-                    };
-                    topology.processor_count += 1;
+                let Some(enabled) = processor_enabled(flags) else {
+                    return Err("reserved MADT local APIC processor flags");
+                };
+                if topology.processor_count == MAX_PROCESSORS {
+                    return Err("too many local APIC processors in MADT");
                 }
+                let uid = read_u8(entry + 2);
+                let apic_id = read_u8(entry + 3);
+                if processor_identity_conflicts(
+                    &topology.processors[..topology.processor_count],
+                    uid,
+                    apic_id,
+                ) {
+                    return Err("duplicate MADT local APIC processor identity");
+                }
+                topology.processors[topology.processor_count] = Processor {
+                    uid,
+                    apic_id,
+                    enabled,
+                };
+                topology.processor_count += 1;
             }
             1 => {
                 if length < 12 {
@@ -570,6 +777,64 @@ fn parse_topology(rsdp_address: u64) -> Result<Topology, &'static str> {
     Ok(topology)
 }
 
+fn processor_enabled(flags: u32) -> Option<bool> {
+    (flags & !3 == 0).then_some(flags & 1 != 0)
+}
+
+fn processor_identity_conflicts(processors: &[Processor], uid: u8, apic_id: u8) -> bool {
+    processors
+        .iter()
+        .any(|processor| processor.uid == uid || processor.apic_id == apic_id)
+}
+
+fn cache_boot_topology(topology: &Topology, bsp_apic_id: u8, bsp_uid: u8) {
+    PROCESSOR_UIDS[0].store(u32::from(bsp_uid), Ordering::Relaxed);
+    PROCESSOR_IDS[0].store(u32::from(bsp_apic_id), Ordering::Relaxed);
+    let mut count = 1usize;
+    for processor in &topology.processors[..topology.processor_count] {
+        if !processor.enabled || processor.apic_id == bsp_apic_id {
+            continue;
+        }
+        PROCESSOR_UIDS[count].store(u32::from(processor.uid), Ordering::Relaxed);
+        PROCESSOR_IDS[count].store(u32::from(processor.apic_id), Ordering::Relaxed);
+        count += 1;
+    }
+    for (index, route) in topology.local_nmis[..topology.local_nmi_count]
+        .iter()
+        .enumerate()
+    {
+        let packed = u32::from(route.processor_uid)
+            | (u32::from(route.flags) << 8)
+            | (u32::from(route.lint) << 24);
+        LOCAL_NMI_ROUTES[index].store(packed, Ordering::Relaxed);
+    }
+    LOCAL_NMI_ROUTE_COUNT.store(topology.local_nmi_count as u32, Ordering::Release);
+    PROCESSOR_COUNT.store(count as u32, Ordering::Release);
+}
+
+fn verify_processor_entry_validation() -> bool {
+    let processors = [
+        Processor {
+            uid: 3,
+            apic_id: 7,
+            enabled: true,
+        },
+        Processor {
+            uid: 4,
+            apic_id: 8,
+            enabled: false,
+        },
+    ];
+
+    processor_enabled(0) == Some(false)
+        && processor_enabled(1) == Some(true)
+        && processor_enabled(2) == Some(false)
+        && processor_enabled(4).is_none()
+        && !processor_identity_conflicts(&processors, 5, 9)
+        && processor_identity_conflicts(&processors, 3, 9)
+        && processor_identity_conflicts(&processors, 5, 8)
+}
+
 const fn default_isa_route(gsi: u32) -> IsaRoute {
     IsaRoute {
         gsi,
@@ -578,29 +843,29 @@ const fn default_isa_route(gsi: u32) -> IsaRoute {
     }
 }
 
-fn configure_local_nmis(topology: &Topology, apic_id: u8, lapic_address: u64) {
-    let processor_uid = topology.processors[..topology.processor_count]
-        .iter()
-        .find(|processor| processor.apic_id == apic_id)
-        .map(|processor| processor.uid);
-    let mut routes = [None; 2];
+fn configure_local_nmis_for_uid(
+    processor_uid: Option<u8>,
+    local_nmi_routes: &[LocalApicNmi],
+    lapic_address: u64,
+) {
+    let mut lint_routes = [None; 2];
     let mut specific_route = [false; 2];
-    for route in &topology.local_nmis[..topology.local_nmi_count] {
+    for route in local_nmi_routes {
         let is_specific = route.processor_uid != 0xff;
         if is_specific && Some(route.processor_uid) != processor_uid {
             continue;
         }
         let lint = usize::from(route.lint);
         if is_specific {
-            routes[lint] = Some(*route);
+            lint_routes[lint] = Some(*route);
             specific_route[lint] = true;
-        } else if !specific_route[lint] && routes[lint].is_none() {
-            routes[lint] = Some(*route);
+        } else if !specific_route[lint] && lint_routes[lint].is_none() {
+            lint_routes[lint] = Some(*route);
         }
     }
 
     for (lint, register) in [LAPIC_LVT_LINT0, LAPIC_LVT_LINT1].into_iter().enumerate() {
-        let value = routes[lint].map_or(IOAPIC_MASKED, |route| {
+        let value = lint_routes[lint].map_or(IOAPIC_MASKED, |route| {
             let mut value = 4 << 8;
             if route.flags & 3 == 3 {
                 value |= IOAPIC_ACTIVE_LOW;
@@ -615,6 +880,13 @@ fn configure_local_nmis(topology: &Topology, apic_id: u8, lapic_address: u64) {
 }
 
 fn find_madt(rsdp_address: u64) -> Result<u64, &'static str> {
+    find_acpi_table(rsdp_address, *b"APIC")?.ok_or("ACPI root table does not contain a MADT")
+}
+
+pub(crate) fn find_acpi_table(
+    rsdp_address: u64,
+    signature: [u8; 4],
+) -> Result<Option<u64>, &'static str> {
     if !direct_mapped_range(rsdp_address, 20) || !bytes_equal(rsdp_address, b"RSD PTR ") {
         return Err("invalid ACPI RSDP address or signature");
     }
@@ -657,12 +929,22 @@ fn find_madt(rsdp_address: u64) -> Result<u64, &'static str> {
         } else {
             u64::from(read_u32(entry_address))
         };
-        if direct_mapped_range(table_address, 4) && bytes_equal(table_address, b"APIC") {
-            validate_sdt(table_address, *b"APIC")?;
-            return Ok(table_address);
+        if direct_mapped_range(table_address, 4) && bytes_equal(table_address, &signature) {
+            validate_sdt(table_address, signature)?;
+            return Ok(Some(table_address));
         }
     }
-    Err("ACPI root table does not contain a MADT")
+    Ok(None)
+}
+
+pub(crate) fn validated_sdt_bytes(
+    address: u64,
+    signature: [u8; 4],
+) -> Result<&'static [u8], &'static str> {
+    let length = validate_sdt(address, signature)?;
+    // SAFETY: Validation confirms the complete immutable ACPI table is mapped
+    // in the persistent HHDM and its checksum/signature are valid.
+    Ok(unsafe { core::slice::from_raw_parts(hhdm_address(address) as *const u8, length) })
 }
 
 fn validate_sdt(address: u64, signature: [u8; 4]) -> Result<usize, &'static str> {

@@ -8,6 +8,7 @@ pub enum Command {
     Help,
     Clear,
     Memory,
+    Uptime,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +26,7 @@ pub fn parse_command(input: &str) -> Result<Option<Command>, ParseError> {
         "help" => Command::Help,
         "clear" => Command::Clear,
         "mem" => Command::Memory,
+        "uptime" => Command::Uptime,
         _ => return Err(ParseError::UnknownCommand),
     };
     if words.next().is_some() {
@@ -42,6 +44,7 @@ mod tests {
         assert_eq!(parse_command("help"), Ok(Some(Command::Help)));
         assert_eq!(parse_command("  clear\t"), Ok(Some(Command::Clear)));
         assert_eq!(parse_command("mem"), Ok(Some(Command::Memory)));
+        assert_eq!(parse_command("uptime"), Ok(Some(Command::Uptime)));
     }
 
     #[test]
@@ -54,6 +57,10 @@ mod tests {
         assert_eq!(parse_command("reboot"), Err(ParseError::UnknownCommand));
         assert_eq!(
             parse_command("mem extra"),
+            Err(ParseError::UnexpectedArguments)
+        );
+        assert_eq!(
+            parse_command("uptime extra"),
             Err(ParseError::UnexpectedArguments)
         );
         assert_eq!(

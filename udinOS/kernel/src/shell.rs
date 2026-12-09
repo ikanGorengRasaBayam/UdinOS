@@ -12,7 +12,7 @@ pub(crate) fn execute_line(input: &str, framebuffer_console_ready: &mut bool) {
         Ok(Some(Command::Help)) => {
             write_output(
                 framebuffer_console_ready,
-                "Built-in commands:\n  help  Show this list\n  clear Clear framebuffer console\n  mem   Show free physical memory\n",
+                "Built-in commands:\n  help   Show this list\n  clear  Clear framebuffer console\n  mem    Show free physical memory\n  uptime Show monotonic uptime\n",
             );
         }
         Ok(Some(Command::Clear)) => {
@@ -39,6 +39,17 @@ pub(crate) fn execute_line(input: &str, framebuffer_console_ready: &mut bool) {
                 output,
                 "PMM free frames: {}\nApproximate free RAM: {} MiB",
                 available_pages, available_mib
+            );
+        }
+        Ok(Some(Command::Uptime)) => {
+            let snapshot = crate::time::monotonic_snapshot();
+            let mut output = ShellOutput {
+                framebuffer_console_ready,
+            };
+            let _ = writeln!(
+                output,
+                "Uptime: {} ms ({} PIT ticks)",
+                snapshot.milliseconds, snapshot.pit_ticks
             );
         }
         Err(ParseError::UnknownCommand) => {

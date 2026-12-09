@@ -37,7 +37,7 @@ reported on serial. PageUp/PageDown navigate a fixed-capacity history of up to
 256 total lines; new output returns the display to the live console. The
 canonical TTY edits up to 128 bytes, supports backspace and Tab-as-space, and
 submits completed lines through a bounded queue on Enter. The kernel dispatches
-submitted lines through built-ins `help`, `clear`, and `mem`; this is not a
+submitted lines through built-ins `help`, `clear`, `mem`, and `uptime`; this is not a
 general shell with arguments, processes, or program execution. ANSI SGR
 colors/bold/reset and line/screen erase are supported, as are cursor
 positioning/movement via CSI `H`/`f`, `A`-`D`, `G`, and `d`. Extended colors
@@ -429,3 +429,21 @@ isolation remain separate open work.
   output into the kernel console. Extended ANSI colors, physical NMI/MCE
   validation, untriggered firmware cache paths, a general shell, and
   user-space execution remain incomplete.
+
+### Current Follow-up Progress - 2026-12-09
+- Classified UEFI `EfiPalCode` (type 13) as firmware-reserved processor code.
+  It remains unavailable to PMM and uses WB only when the complete descriptor
+  advertises WB capability; otherwise its active aliases are configured UC.
+  This does not execute PAL code or make the mapping executable.
+- Added host coverage for type recognition, cache-capability selection, and
+  PMM exclusion. OVMF supplies no type-13 descriptor, so the actual cache
+  transition remains unverified at runtime.
+- Validation: `cargo fmt --all -- --check`, `make test` (94 host tests), and
+  `make qemu-test` passed for APIC/NX and PIC/no-NX.
+- Added a common saturating PIT IRQ0 tick counter and millisecond conversion;
+  the new no-argument `uptime` built-in reports this coarse monotonic time.
+  QEMU waits for 100 ticks and verifies two increasing uptime samples in both
+  APIC/NX and PIC/no-NX modes. The source is nominally 100 Hz with about 10 ms
+  resolution, not high-resolution or wall-clock time.
+- Validation after the timer change: `cargo fmt --all -- --check`, `make test`
+  (94 host tests), and `make qemu-test` passed for APIC/NX and PIC/no-NX.

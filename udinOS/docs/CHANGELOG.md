@@ -1,5 +1,179 @@
 # Changelog
 
+## Unreleased - bounded kernel heap and Rust `alloc`
+
+- Added a fixed 4 MiB higher-half heap backed by PMM frames, a terminal guard
+  page, small-object slab classes, and first-fit contiguous page runs for larger
+  layouts. The shared allocator detects invalid/double frees and returns null
+  on raw allocation exhaustion; the kernel allocation-error handler reports
+  infallible allocation failure explicitly.
+- Enabled `alloc` in the custom kernel build and installed an IRQ-save
+  `GlobalAlloc`. QEMU boot exercises the guard fault, alignment, fragmentation,
+  OOM, double-free detection, and actual `Box`, `Vec`, `Arc`, and `BTreeMap`
+  use. Heap initialization follows AP trampoline/stack setup to preserve
+  low-memory resources.
+- Host tests cover slab reuse, layout alignment, large allocations,
+  fragmentation, OOM, and double-free. `make test`, formatting, kernel build,
+  and all four QEMU profiles passed. The allocator is fixed-capacity, eagerly
+  backed, and not yet safe for concurrent allocation from active APs.
+
+## Unreleased - bounded PCIe ECAM capability inventory
+
+- Added a bounded parser for conventional PCI capability lists. It validates
+  pointer alignment and range, detects cycles, and decodes MSI message
+  controls plus MSI-X control/table/PBA metadata. It rejects truncated or
+  invalid capability layouts. Host tests cover pointer bounds, malformed
+  fields, MSI-X BAR sizing, overlap, and table/PBA extents.
+- Integrated read-only inventory into segment-0 PCI scanning. The kernel
+  reports capability counts and decoded state, validates MSI-X regions against
+  sized BARs, and logs malformed metadata without changing MSI/MSI-X registers,
+  accessing device tables, or enabling interrupts. BAR sizing remains the
+  existing separate operation and restores/verifies config state. ACPI MCFG
+  is validated, and discovered segment-0 PCIe function pages are mapped UC only
+  when UEFI Reserved/MMIO descriptors cover them. The 4 KiB extended-capability
+  chain parser rejects malformed headers, pointers, and cycles.
+- QEMU APIC profiles include an explicit virtual PCIe root port and each
+  reports one MCFG allocation, one ECAM page, two extended capabilities, and
+  zero malformed/unavailable entries. Each validated capability's ID, version,
+  and offset is emitted and checked against the summary. PIC/no-NX omits that
+  device because QEMU requires MSI-X support unavailable to its PIC-only
+  interrupt controller; it confirms no ECAM functions are accessed.
+- Validation: 112 host tests, formatting, build, and the complete four-profile
+  `make qemu-test` matrix passed. The kernel does not program MSI/MSI-X or read
+  their device tables. PCI segments other than 0, interrupt routing/enabling,
+  drivers, and DMA remain unimplemented.
+
+## Unreleased - synthetic reclaimable RAM cache-policy validation
+
+- Extracted the WB-versus-UC decision for conventional and reclaimable
+  Boot Services RAM into the shared memory crate and made kernel page-table
+  setup use the same tested selector.
+- Added synthetic host coverage showing that WB-capable RAM selects WB,
+  otherwise-reclaimable RAM without WB selects UC but remains excluded from
+  PMM, and runtime/ACPI descriptors are not treated as reclaimable RAM.
+  Invalid candidate descriptors are rejected explicitly.
+- Added a QEMU boot probe that allocates one exclusive PMM frame, switches its
+  identity and HHDM aliases WB→UC→WB, checks data through both aliases, and
+  restores WB before releasing the frame. The QEMU matrix requires its success
+  marker in every profile.
+- Validation: 98 host tests and formatting passed. `make qemu-test` rebuilt the
+  kernel and passed all four APIC/PIC profiles. OVMF still supplies no
+  WB-incapable RAM descriptor; the synthetic probe validates the shared
+  page-table transition, not that firmware fallback case.
+
+## Unreleased - maximum eight-CPU AP startup validation
+
+- Extended `make qemu-test` with an eight-vCPU profile. It verifies all seven
+  APs online, CPU identity, AP-to-BSP acknowledgements, and targeted BSP-to-AP
+  IPIs, while retaining the four-vCPU, single-vCPU, and PIC/no-NX profiles.
+- The first maximum-topology run exposed that AP stack allocations could
+  consume all PMM frames below 1 MiB before the SIPI trampoline was allocated.
+  AP preparation now reserves the trampoline frame before allocating stacks
+  and releases it on stack-preparation rollback.
+- Validation: 95 host tests and formatting passed. Two consecutive
+  `make qemu-test` runs passed all four profiles, including the full interactive
+  device and terminal checks plus all seven APs and cross-CPU IPIs at `-smp 8`.
+
+## Unreleased - xAPIC AP startup and cross-CPU IPI
+
+- Added sequential INIT/SIPI startup for up to eight xAPIC-addressable CPUs.
+  Each AP receives guarded stacks, a private GDT/TSS, local-APIC setup, and its
+  CPU-local GS record, then remains parked rather than running scheduled work.
+- Added a low-memory SIPI trampoline and below-4-GiB cloned page-table root so
+  APs can enter long mode after the BSP's identity-map transition. Fixed the
+  real-mode GDTR operand to load its offset as an immediate; the prior encoding
+  loaded a pseudo-descriptor from unrelated trampoline bytes and triple-faulted
+  the AP.
+- Added vector-71 AP-to-BSP acknowledgement and targeted BSP-to-AP IPI checks.
+  `make qemu-test` now requires all three APs and both IPI directions in the
+  four-vCPU profile, plus explicit skip markers for the single-vCPU and PIC
+  profiles. This is AP bring-up validation, not general SMP execution or
+  scheduler support.
+- Validation: 95 host tests, formatting check, build, and two consecutive full
+  QEMU matrices passed, including APIC/NX, four-vCPU AP startup/IPIs, and
+  PIC/no-NX.
+
+## Unreleased - MADT xAPIC processor inventory validation
+
+- The MADT parser now rejects reserved local-APIC processor flags and duplicate
+  processor UIDs or APIC IDs. APIC initialization requires the running BSP to
+  appear as enabled and reports the enabled processor count and BSP APIC ID.
+  A boot-time validator probe covers duplicate identities and processor flag
+  handling. Initialization restores the prior `IA32_APIC_BASE` value if BSP
+  validation fails.
+- Extended `make qemu-test` with a four-vCPU APIC profile. The single-vCPU
+  profile verified one enabled MADT processor, and `-smp 4` verified four;
+  both completed the full interactive stability checks. PIC/no-NX still
+  exercises the legacy fallback.
+- Secondary processors remain offline; this is topology validation only, not
+  AP startup or SMP execution.
+
+## Unreleased - bootstrap CPU-local GS state
+
+- Added a 256-entry, 64-byte-aligned CPU-local record array. The bootstrap CPU
+  initializes logical ID 0, optional local APIC ID, and online state, then
+  installs its record through `IA32_GS_BASE`. The `GS:0` accessor validates
+  slot range/alignment and its self-pointer before dereferencing it.
+- Boot initialization verifies the record, online state, logical ID, and APIC
+  ID; it also injects unaligned and one-past-end self-pointers to verify
+  rejection, then restores the valid pointer. `make build`, `make test`
+  (94 host tests), and two consecutive `make qemu-test` runs passed on
+  APIC/NX and PIC/no-NX.
+- Only the bootstrap processor is initialized. Secondary slots are offline;
+  this does not add AP startup, cross-CPU IPI, or SMP execution.
+
+## Unreleased - xAPIC self-IPI delivery probe
+
+- Registered xAPIC vector 70 and added a bounded ICR self-shorthand fixed
+  delivery request. The handler counts and EOIs the interrupt; boot reports
+  success only after exactly one delivery and reports queue/delivery failures.
+- Two consecutive `make qemu-test` runs verified exactly one self-IPI delivery
+  on APIC/NX and an explicit skipped result on PIC/no-NX. Host regressions and
+  Rust formatting checks passed.
+- This validates local single-processor delivery only; AP startup, cross-CPU
+  IPI, per-CPU state, x2APIC, and SMP remain unimplemented.
+
+## Unreleased - coherent monotonic clock snapshots
+
+- Added `time::monotonic_snapshot()`, which samples the PIT tick counter once
+  and derives milliseconds from that sample. The boot diagnostic and `uptime`
+  command now report a coherent tick/time pair rather than reading the counter
+  separately for each field.
+- The source remains the PIT at approximately 100 Hz; this does not add
+  alternate clock sources, high-resolution time, deadlines, sleep, or scheduler
+  timeouts.
+- `cargo fmt --all -- --check`, `make build`, `make test` (94 host tests), and
+  `make qemu-test` passed. APIC/NX and PIC/no-NX both validated uptime
+  conversion and increasing snapshots.
+
+## Unreleased - IRQ-save RAII spin lock
+
+- Added a kernel `InterruptSpinLock<T>` that disables local maskable interrupts
+  during lock ownership, uses atomic acquire/release ordering, and restores the
+  previous IF state when its non-`Send` RAII guard drops.
+- Added a boot probe that performs 32 lock acquisitions with IF initially clear
+  and 32 with IF initially set, checks protected counter updates and IF state,
+  and fails boot if the lock invariant is violated.
+- `cargo fmt --all -- --check`, `make build`, and `make test` (94 host tests)
+  passed. `make qemu-test` passed on APIC/NX and PIC/no-NX and verified the lock
+  probe in both profiles.
+- This primitive is not yet used to protect shared subsystems. It is
+  non-reentrant, must not be used from NMI/MCE handlers, and has no SMP
+  contention validation; SMP remains unsupported.
+
+## Unreleased - PIT monotonic timebase
+
+- Centralized PIT IRQ0 accounting in a saturating monotonic tick counter shared
+  by xAPIC/IOAPIC and legacy PIC routing. The millisecond conversion uses the
+  configured PIT divisor and nominal input frequency rather than assuming an
+  exact 100 Hz.
+- Added the no-argument `uptime` kernel built-in. The QEMU matrix now confirms
+  100 PIT ticks in both routing profiles and verifies that two uptime readings
+  increase in each profile. Host tests cover parsing and reject arguments.
+- The clock has approximately 10 ms resolution and is based on the legacy PIT;
+  it is not a high-resolution/TSC or wall-clock source. No sleep, timeout
+  scheduler, or SMP timekeeping is claimed.
+
 ## Unreleased - Serial output reliability and QEMU stability matrix
 
 - After successful UART initialization, raw serial output now waits for the
@@ -24,6 +198,14 @@
   so that specific cache transition is not claimed as runtime-tested.
 - After this change, `cargo fmt --all -- --check`, `make test` (92 host tests),
   and `make qemu-test` passed on APIC/NX and PIC/no-NX.
+- UEFI `EfiPalCode` (type 13), reserved for processor code, is now explicitly
+  cache-typed WB only when the full descriptor advertises WB capability,
+  otherwise UC. It remains unavailable to PMM; the kernel does not execute it.
+  Host tests cover type recognition, capability checks, and PMM exclusion.
+  OVMF supplies no type-13 descriptor, so the page-table transition is not
+  runtime-verified.
+- `cargo fmt --all -- --check`, `make test` (94 host tests), and
+  `make qemu-test` passed on APIC/NX and PIC/no-NX after this change.
 - Renamed the graphical QEMU launcher target to `run-gui`; the existing `run`
   target remains the headless serial-console launcher. `run-gui` forwards COM1
   diagnostics to the invoking terminal while displaying the framebuffer.

@@ -11,6 +11,17 @@ const PAGE_SIZE: u64 = 4096;
 
 struct ScanSummary {
     functions: u32,
+    capability_lists: u32,
+    standard_capabilities: u32,
+    msi_capable_functions: u32,
+    msix_capable_functions: u32,
+    malformed_capability_metadata: u32,
+    mcfg_allocations: u32,
+    ecam_config_pages: u32,
+    pcie_functions: u32,
+    extended_capabilities: u32,
+    malformed_extended_capability_lists: u32,
+    ecam_unavailable_functions: u32,
     uncached_bars: u32,
     write_combining_bars: u32,
     skipped_bars: u32,
@@ -20,11 +31,23 @@ struct ScanSummary {
 /// # Safety
 /// The caller must keep interrupts disabled and serialize PCI and page-table access.
 pub(super) unsafe fn initialize(
+    rsdp_address: u64,
     memory_map: &[udin_ubp::MemoryMapEntry],
     framebuffer: udin_ubp::FramebufferInfo,
 ) -> Result<bool, &'static str> {
     let mut summary = ScanSummary {
         functions: 0,
+        capability_lists: 0,
+        standard_capabilities: 0,
+        msi_capable_functions: 0,
+        msix_capable_functions: 0,
+        malformed_capability_metadata: 0,
+        mcfg_allocations: 0,
+        ecam_config_pages: 0,
+        pcie_functions: 0,
+        extended_capabilities: 0,
+        malformed_extended_capability_lists: 0,
+        ecam_unavailable_functions: 0,
         uncached_bars: 0,
         write_combining_bars: 0,
         skipped_bars: 0,
@@ -41,6 +64,10 @@ pub(super) unsafe fn initialize(
     let mut queue_tail = 1;
     buses[0] = 0;
     queued[0] = true;
+    let mcfg = load_mcfg_table(rsdp_address);
+    if let Some(mcfg) = mcfg {
+        summary.mcfg_allocations = mcfg.allocation_count() as u32;
+    }
 
     while queue_head < queue_tail {
         let bus = buses[queue_head];
@@ -51,6 +78,7 @@ pub(super) unsafe fn initialize(
             &mut queue_tail,
             &mut queued,
             &mut summary,
+            mcfg.as_ref(),
             memory_map,
             framebuffer_range,
         )?;
@@ -65,6 +93,32 @@ pub(super) unsafe fn initialize(
     crate::serial::write_raw(" memory BARs WC, ");
     crate::write_decimal(u64::from(summary.skipped_bars));
     crate::serial::write_raw(" memory BARs skipped\n");
+    crate::serial::write_raw("PCI capabilities: ");
+    crate::write_decimal(u64::from(summary.capability_lists));
+    crate::serial::write_raw(" lists, ");
+    crate::write_decimal(u64::from(summary.msi_capable_functions));
+    crate::serial::write_raw(" MSI-capable functions, ");
+    crate::write_decimal(u64::from(summary.msix_capable_functions));
+    crate::serial::write_raw(" MSI-X-capable functions, ");
+    crate::write_decimal(u64::from(summary.standard_capabilities));
+    crate::serial::write_raw(" entries, ");
+    crate::write_decimal(u64::from(summary.malformed_capability_metadata));
+    crate::serial::write_raw(
+        " malformed capability metadata; read-only, kernel does not enable interrupts\n",
+    );
+    crate::serial::write_raw("PCIe extended capabilities: ");
+    crate::write_decimal(u64::from(summary.mcfg_allocations));
+    crate::serial::write_raw(" MCFG allocations, ");
+    crate::write_decimal(u64::from(summary.ecam_config_pages));
+    crate::serial::write_raw(" ECAM pages, ");
+    crate::write_decimal(u64::from(summary.pcie_functions));
+    crate::serial::write_raw(" PCIe functions, ");
+    crate::write_decimal(u64::from(summary.extended_capabilities));
+    crate::serial::write_raw(" entries, ");
+    crate::write_decimal(u64::from(summary.malformed_extended_capability_lists));
+    crate::serial::write_raw(" malformed lists, ");
+    crate::write_decimal(u64::from(summary.ecam_unavailable_functions));
+    crate::serial::write_raw(" unavailable functions; read-only\n");
     Ok(!summary.framebuffer_wc_blocked)
 }
 
@@ -74,6 +128,7 @@ fn scan_bus(
     queue_tail: &mut usize,
     queued: &mut [bool; MAX_BUSES],
     summary: &mut ScanSummary,
+    mcfg: Option<&udin_pci::McfgTable>,
     memory_map: &[udin_ubp::MemoryMapEntry],
     framebuffer_range: Option<(u64, u64)>,
 ) -> Result<(), &'static str> {
@@ -93,6 +148,7 @@ fn scan_bus(
             queue_tail,
             queued,
             summary,
+            mcfg,
             memory_map,
             framebuffer_range,
         )?;
@@ -109,6 +165,7 @@ fn scan_bus(
                         queue_tail,
                         queued,
                         summary,
+                        mcfg,
                         memory_map,
                         framebuffer_range,
                     )?;
@@ -128,11 +185,41 @@ fn scan_function(
     queue_tail: &mut usize,
     queued: &mut [bool; MAX_BUSES],
     summary: &mut ScanSummary,
+    mcfg: Option<&udin_pci::McfgTable>,
     memory_map: &[udin_ubp::MemoryMapEntry],
     framebuffer_range: Option<(u64, u64)>,
 ) -> Result<(), &'static str> {
     summary.functions = summary.functions.saturating_add(1);
     let header_type = header & 0x7f;
+    let capabilities = match read_capability_list(bus, device, function, header_type) {
+        Ok(Some(capabilities)) => {
+            summary.capability_lists = summary.capability_lists.saturating_add(1);
+            summary.standard_capabilities = summary
+                .standard_capabilities
+                .saturating_add(u32::from(capabilities.capability_count));
+            if let Some(msi) = capabilities.msi {
+                summary.msi_capable_functions = summary.msi_capable_functions.saturating_add(1);
+                report_msi_capability(bus, device, function, msi);
+            }
+            if let Some(msix) = capabilities.msix {
+                summary.msix_capable_functions = summary.msix_capable_functions.saturating_add(1);
+                report_msix_capability(bus, device, function, msix);
+            }
+            Some(capabilities)
+        }
+        Ok(None) => None,
+        Err(error) => {
+            summary.malformed_capability_metadata =
+                summary.malformed_capability_metadata.saturating_add(1);
+            report_malformed_capability(bus, device, function, capability_error_message(error));
+            None
+        }
+    };
+
+    if capabilities.is_some_and(|capabilities| capabilities.pcie) {
+        scan_extended_capabilities(bus, device, function, mcfg, memory_map, summary)?;
+    }
+
     if header_type == 1 && (read_config(bus, device, function, 0x08) >> 16) as u16 == 0x0604 {
         let numbers = read_config(bus, device, function, 0x18);
         let secondary = (numbers >> 8) as u8;
@@ -154,10 +241,388 @@ fn scan_function(
         device,
         function,
         bar_count,
+        capabilities.and_then(|capabilities| capabilities.msix),
         summary,
         memory_map,
         framebuffer_range,
     )
+}
+
+fn load_mcfg_table(rsdp_address: u64) -> Option<udin_pci::McfgTable> {
+    let address = match super::apic::find_acpi_table(rsdp_address, *b"MCFG") {
+        Ok(Some(address)) => address,
+        Ok(None) => {
+            crate::serial::write_raw(
+                "PCIe extended capability scan unavailable: ACPI MCFG absent\n",
+            );
+            return None;
+        }
+        Err(_) => {
+            crate::serial::write_raw(
+                "PCIe extended capability scan unavailable: ACPI root invalid\n",
+            );
+            return None;
+        }
+    };
+    let table = match super::apic::validated_sdt_bytes(address, *b"MCFG") {
+        Ok(table) => table,
+        Err(_) => {
+            crate::serial::write_raw("PCIe extended capability scan unavailable: MCFG invalid\n");
+            return None;
+        }
+    };
+    match udin_pci::parse_mcfg_table(table) {
+        Ok(table) => Some(table),
+        Err(_) => {
+            crate::serial::write_raw("PCIe extended capability scan unavailable: MCFG malformed\n");
+            None
+        }
+    }
+}
+
+fn scan_extended_capabilities(
+    bus: u8,
+    device: u8,
+    function: u8,
+    mcfg: Option<&udin_pci::McfgTable>,
+    memory_map: &[udin_ubp::MemoryMapEntry],
+    summary: &mut ScanSummary,
+) -> Result<(), &'static str> {
+    let Some(mcfg) = mcfg else {
+        summary.ecam_unavailable_functions = summary.ecam_unavailable_functions.saturating_add(1);
+        report_ecam_unavailable(bus, device, function, "valid MCFG is unavailable", None);
+        return Ok(());
+    };
+    let Some(config_page) = mcfg.config_address(0, bus, device, function, 0) else {
+        summary.ecam_unavailable_functions = summary.ecam_unavailable_functions.saturating_add(1);
+        report_ecam_unavailable(bus, device, function, "BDF is outside segment-0 MCFG", None);
+        return Ok(());
+    };
+    let Some(config_end) = config_page.checked_add(PAGE_SIZE) else {
+        return Err("PCIe ECAM configuration-page address overflow");
+    };
+    if config_end > 1 << 39 {
+        summary.ecam_unavailable_functions = summary.ecam_unavailable_functions.saturating_add(1);
+        report_ecam_unavailable(
+            bus,
+            device,
+            function,
+            "ECAM page is outside the HHDM",
+            Some(config_page),
+        );
+        return Ok(());
+    }
+    if !memory_map_covers_ecam_range(memory_map, config_page, PAGE_SIZE) {
+        summary.ecam_unavailable_functions = summary.ecam_unavailable_functions.saturating_add(1);
+        report_ecam_unavailable(
+            bus,
+            device,
+            function,
+            "ECAM page is not covered by UEFI reserved/MMIO descriptors",
+            Some(config_page),
+        );
+        report_ecam_descriptors(memory_map, config_page, PAGE_SIZE);
+        return Ok(());
+    }
+    // SAFETY: MCFG identifies this ECAM page, its complete range is reserved
+    // by UEFI, it lies inside the HHDM, and access is serialized before APs.
+    unsafe {
+        crate::memory::paging::set_mmio_range(config_page, PAGE_SIZE)
+            .map_err(|_| "could not establish UC mapping for PCIe ECAM page")?;
+    }
+    summary.ecam_config_pages = summary.ecam_config_pages.saturating_add(1);
+    summary.pcie_functions = summary.pcie_functions.saturating_add(1);
+    match udin_pci::parse_extended_capabilities_with_observer(
+        0x100,
+        |offset| read_ecam_config_dword(config_page, offset),
+        |offset, header| report_extended_capability(bus, device, function, offset, header),
+    ) {
+        Ok(capabilities) => {
+            summary.extended_capabilities = summary
+                .extended_capabilities
+                .saturating_add(u32::from(capabilities.capability_count));
+        }
+        Err(_) => {
+            summary.malformed_extended_capability_lists = summary
+                .malformed_extended_capability_lists
+                .saturating_add(1);
+            report_malformed_capability(
+                bus,
+                device,
+                function,
+                "PCIe extended capability chain is invalid",
+            );
+        }
+    }
+    Ok(())
+}
+
+fn report_ecam_unavailable(
+    bus: u8,
+    device: u8,
+    function: u8,
+    reason: &str,
+    physical_address: Option<u64>,
+) {
+    crate::serial::write_raw("PCIe ECAM unavailable ");
+    write_bdf(bus, device, function);
+    crate::serial::write_raw(": ");
+    crate::serial::write_raw(reason);
+    if let Some(physical_address) = physical_address {
+        crate::serial::write_raw(" at ");
+        crate::write_hex(physical_address);
+    }
+    crate::serial::write_raw("\n");
+}
+
+fn report_ecam_descriptors(
+    memory_map: &[udin_ubp::MemoryMapEntry],
+    physical_start: u64,
+    length: u64,
+) {
+    let Some(physical_end) = physical_start.checked_add(length) else {
+        return;
+    };
+    for entry in memory_map {
+        let Some(entry_length) = entry.page_count.checked_mul(PAGE_SIZE) else {
+            continue;
+        };
+        let Some(entry_end) = entry.physical_start.checked_add(entry_length) else {
+            continue;
+        };
+        if entry.physical_start < physical_end && physical_start < entry_end {
+            crate::serial::write_raw("PCIe ECAM UEFI descriptor: type=");
+            crate::write_decimal(u64::from(entry.typ));
+            crate::serial::write_raw(" base=");
+            crate::write_hex(entry.physical_start);
+            crate::serial::write_raw(" pages=");
+            crate::write_decimal(entry.page_count);
+            crate::serial::write_raw("\n");
+        }
+    }
+}
+
+fn memory_map_covers_ecam_range(
+    memory_map: &[udin_ubp::MemoryMapEntry],
+    physical_start: u64,
+    length: u64,
+) -> bool {
+    let Some(physical_end) = physical_start.checked_add(length) else {
+        return false;
+    };
+    if length == 0 {
+        return false;
+    }
+    let mut cursor = physical_start;
+    while cursor < physical_end {
+        let next = memory_map
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry.typ,
+                    udin_ubp::EFI_MEMORY_TYPE_RESERVED | udin_ubp::EFI_MEMORY_TYPE_MMIO
+                )
+            })
+            .filter_map(|entry| {
+                let entry_length = entry.page_count.checked_mul(PAGE_SIZE)?;
+                let entry_end = entry.physical_start.checked_add(entry_length)?;
+                (entry.physical_start <= cursor && cursor < entry_end).then_some(entry_end)
+            })
+            .max();
+        let Some(next) = next else {
+            return false;
+        };
+        cursor = next.min(physical_end);
+    }
+    true
+}
+
+fn read_ecam_config_dword(config_page: u64, offset: u16) -> u32 {
+    let address = crate::memory::paging::physical_to_virtual(config_page)
+        .expect("validated ECAM config page is inside the HHDM")
+        + u64::from(offset);
+    // SAFETY: The MCFG page was verified as UEFI reserved/MMIO and mapped UC before
+    // any volatile ECAM access. The parser supplies aligned in-range offsets.
+    unsafe { core::ptr::read_volatile(address as *const u32) }
+}
+
+fn report_extended_capability(bus: u8, device: u8, function: u8, offset: u16, header: u32) {
+    crate::serial::write_raw("PCIe extended capability ");
+    write_bdf(bus, device, function);
+    crate::serial::write_raw(": id=");
+    crate::write_hex(u64::from(header as u16));
+    crate::serial::write_raw(", version=");
+    crate::write_decimal(u64::from((header >> 16) & 0xf));
+    crate::serial::write_raw(", offset=");
+    crate::write_hex(u64::from(offset));
+    crate::serial::write_raw("\n");
+}
+
+fn read_capability_list(
+    bus: u8,
+    device: u8,
+    function: u8,
+    header_type: u8,
+) -> Result<Option<udin_pci::CapabilityListSummary>, udin_pci::CapabilityListError> {
+    if read_config_word(bus, device, function, 0x06) & (1 << 4) == 0 {
+        return Ok(None);
+    }
+    let pointer_register = match header_type {
+        0 | 1 => 0x34,
+        2 => 0x14,
+        _ => return Ok(None),
+    };
+    let pointer = read_config(bus, device, function, pointer_register) as u8;
+    udin_pci::parse_capability_list(pointer, |offset| read_config(bus, device, function, offset))
+        .map(Some)
+}
+
+fn report_msi_capability(
+    bus: u8,
+    device: u8,
+    function: u8,
+    capability: udin_pci::MsiCapabilityInfo,
+) {
+    crate::serial::write_raw("PCI MSI ");
+    write_bdf(bus, device, function);
+    crate::serial::write_raw(": enabled=");
+    crate::serial::write_raw(if capability.enabled { "yes" } else { "no" });
+    crate::serial::write_raw(", max-messages=");
+    crate::write_decimal(u64::from(capability.max_messages));
+    crate::serial::write_raw(", enabled-messages=");
+    crate::write_decimal(u64::from(capability.enabled_messages));
+    crate::serial::write_raw(", address-bits=");
+    crate::write_decimal(if capability.address_64bit { 64 } else { 32 });
+    crate::serial::write_raw(", per-vector-masking=");
+    crate::serial::write_raw(if capability.per_vector_masking {
+        "yes\n"
+    } else {
+        "no\n"
+    });
+}
+
+fn report_msix_capability(
+    bus: u8,
+    device: u8,
+    function: u8,
+    capability: udin_pci::MsixCapabilityInfo,
+) {
+    crate::serial::write_raw("PCI MSI-X ");
+    write_bdf(bus, device, function);
+    crate::serial::write_raw(": enabled=");
+    crate::serial::write_raw(if capability.enabled { "yes" } else { "no" });
+    crate::serial::write_raw(", function-masked=");
+    crate::serial::write_raw(if capability.function_masked {
+        "yes"
+    } else {
+        "no"
+    });
+    crate::serial::write_raw(", table-entries=");
+    crate::write_decimal(u64::from(capability.table_size));
+    crate::serial::write_raw(", table-bar=");
+    crate::write_decimal(u64::from(capability.table.bar_index));
+    crate::serial::write_raw(", table-offset=");
+    crate::write_hex(u64::from(capability.table.offset));
+    crate::serial::write_raw(", pba-bar=");
+    crate::write_decimal(u64::from(capability.pending_bit_array.bar_index));
+    crate::serial::write_raw(", pba-offset=");
+    crate::write_hex(u64::from(capability.pending_bit_array.offset));
+    crate::serial::write_raw("\n");
+}
+
+fn report_malformed_capability(bus: u8, device: u8, function: u8, reason: &str) {
+    crate::serial::write_raw("PCI malformed capability metadata: ");
+    write_bdf(bus, device, function);
+    crate::serial::write_raw(": ");
+    crate::serial::write_raw(reason);
+    crate::serial::write_raw("\n");
+}
+
+fn capability_error_message(error: udin_pci::CapabilityListError) -> &'static str {
+    match error {
+        udin_pci::CapabilityListError::PointerOutOfRange => {
+            "conventional capability pointer is out of range"
+        }
+        udin_pci::CapabilityListError::MisalignedPointer => {
+            "conventional capability pointer is misaligned"
+        }
+        udin_pci::CapabilityListError::CycleDetected => "conventional capability list has a cycle",
+        udin_pci::CapabilityListError::DuplicateMsiCapability => "duplicate MSI capability",
+        udin_pci::CapabilityListError::DuplicateMsixCapability => "duplicate MSI-X capability",
+        udin_pci::CapabilityListError::MsiCapabilityOutOfBounds => {
+            "MSI capability exceeds conventional configuration space"
+        }
+        udin_pci::CapabilityListError::InvalidMsiMessageCount => {
+            "MSI message-count fields are invalid"
+        }
+        udin_pci::CapabilityListError::InvalidMsiReservedBits => {
+            "MSI reserved control bits are set"
+        }
+        udin_pci::CapabilityListError::MsixCapabilityOutOfBounds => {
+            "MSI-X capability exceeds conventional configuration space"
+        }
+        udin_pci::CapabilityListError::InvalidMsixReservedBits => {
+            "MSI-X reserved control bits are set"
+        }
+        udin_pci::CapabilityListError::InvalidMsixBarIndex => "MSI-X BAR index is invalid",
+        udin_pci::CapabilityListError::McfgTooShort => "ACPI MCFG table is truncated",
+        udin_pci::CapabilityListError::McfgSignatureMismatch => "ACPI MCFG signature is invalid",
+        udin_pci::CapabilityListError::McfgLengthMismatch => {
+            "ACPI MCFG length does not match its buffer"
+        }
+        udin_pci::CapabilityListError::McfgChecksumMismatch => "ACPI MCFG checksum is invalid",
+        udin_pci::CapabilityListError::McfgReservedFieldNonzero => {
+            "ACPI MCFG reserved field is nonzero"
+        }
+        udin_pci::CapabilityListError::McfgInvalidEntryArray => {
+            "ACPI MCFG allocation array is malformed"
+        }
+        udin_pci::CapabilityListError::McfgTooManyAllocations => {
+            "ACPI MCFG allocation count exceeds limit"
+        }
+        udin_pci::CapabilityListError::McfgInvalidBase => "ACPI MCFG base is zero",
+        udin_pci::CapabilityListError::McfgInvalidBaseAlignment => {
+            "ACPI MCFG base is not 1 MiB aligned"
+        }
+        udin_pci::CapabilityListError::McfgInvalidBusRange => "ACPI MCFG bus range is invalid",
+        udin_pci::CapabilityListError::McfgAddressOverflow => "ACPI MCFG address range overflows",
+        udin_pci::CapabilityListError::McfgOverlappingBusRanges => "ACPI MCFG bus ranges overlap",
+        udin_pci::CapabilityListError::McfgOverlappingAddressRanges => {
+            "ACPI MCFG address ranges overlap"
+        }
+        udin_pci::CapabilityListError::ExtendedCapabilityPointerOutOfRange => {
+            "PCIe extended capability pointer is out of range"
+        }
+        udin_pci::CapabilityListError::ExtendedCapabilityMisalignedPointer => {
+            "PCIe extended capability pointer is misaligned"
+        }
+        udin_pci::CapabilityListError::ExtendedCapabilityCycleDetected => {
+            "PCIe extended capability list has a cycle"
+        }
+        udin_pci::CapabilityListError::ExtendedCapabilityInvalidHeader => {
+            "PCIe extended capability header is invalid"
+        }
+    }
+}
+
+fn msix_layout_error_message(error: udin_pci::MsixLayoutError) -> &'static str {
+    match error {
+        udin_pci::MsixLayoutError::InvalidTableSize => "MSI-X table size is zero",
+        udin_pci::MsixLayoutError::BarIndexOutOfRange => "MSI-X BAR index exceeds header BARs",
+        udin_pci::MsixLayoutError::MissingTableBar => "MSI-X table BAR is not a memory BAR",
+        udin_pci::MsixLayoutError::MissingPendingBitArrayBar => "MSI-X PBA BAR is not a memory BAR",
+        udin_pci::MsixLayoutError::TableOutsideBar => "MSI-X table exceeds its BAR",
+        udin_pci::MsixLayoutError::PendingBitArrayOutsideBar => "MSI-X PBA exceeds its BAR",
+        udin_pci::MsixLayoutError::TableAndPendingBitArrayOverlap => "MSI-X table overlaps its PBA",
+    }
+}
+
+fn find_bar(ranges: &[Option<(u8, MemoryBar)>], bar_index: u8) -> Option<MemoryBar> {
+    ranges
+        .iter()
+        .flatten()
+        .find(|(index, _)| *index == bar_index)
+        .map(|(_, bar)| *bar)
 }
 
 fn probe_and_map_bars(
@@ -165,6 +630,7 @@ fn probe_and_map_bars(
     device: u8,
     function: u8,
     bar_count: usize,
+    msix: Option<udin_pci::MsixCapabilityInfo>,
     summary: &mut ScanSummary,
     memory_map: &[udin_ubp::MemoryMapEntry],
     framebuffer_range: Option<(u64, u64)>,
@@ -179,7 +645,7 @@ fn probe_and_map_bars(
     while index < bar_count {
         let offset = 0x10 + (index as u8) * 4;
         let base_low = read_config(bus, device, function, offset);
-        if base_low == 0 || base_low & 1 != 0 {
+        if base_low & 1 != 0 {
             index += 1;
             continue;
         }
@@ -219,10 +685,14 @@ fn probe_and_map_bars(
         restore_failed |= read_config(bus, device, function, offset) != base_low;
 
         match decode_memory_bar(base_low, mask_low, base_high, mask_high) {
-            Ok(Some(bar)) if bar.base != 0 => {
+            Ok(Some(bar)) => {
                 ranges[range_count] = Some((index as u8, bar));
                 range_count += 1;
+                if bar.base == 0 {
+                    summary.skipped_bars = summary.skipped_bars.saturating_add(1);
+                }
             }
+            Ok(None) if base_low == 0 => {}
             Ok(_) => summary.skipped_bars = summary.skipped_bars.saturating_add(1),
             Err(_) => summary.skipped_bars = summary.skipped_bars.saturating_add(1),
         }
@@ -235,7 +705,23 @@ fn probe_and_map_bars(
         return Err("could not restore PCI configuration state after BAR sizing");
     }
 
+    if let Some(msix) = msix {
+        let table_bar = find_bar(&ranges[..range_count], msix.table.bar_index);
+        let pending_bit_array_bar =
+            find_bar(&ranges[..range_count], msix.pending_bit_array.bar_index);
+        if let Err(error) =
+            udin_pci::validate_msix_layout(msix, bar_count, table_bar, pending_bit_array_bar)
+        {
+            summary.malformed_capability_metadata =
+                summary.malformed_capability_metadata.saturating_add(1);
+            report_malformed_capability(bus, device, function, msix_layout_error_message(error));
+        }
+    }
+
     for (bar_index, bar) in ranges[..range_count].iter().flatten() {
+        if bar.base == 0 {
+            continue;
+        }
         if framebuffer_range.is_some_and(|(start, length)| {
             udin_pci::blocks_write_combining_for_range(*bar, start, length)
         }) {

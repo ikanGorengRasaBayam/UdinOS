@@ -34,6 +34,28 @@ pub struct Tss {
     pub io_map_base: u16,
 }
 
+impl Tss {
+    const fn empty() -> Self {
+        Self {
+            reserved0: 0,
+            rsp0: 0,
+            rsp1: 0,
+            rsp2: 0,
+            reserved1: 0,
+            ist1: 0,
+            ist2: 0,
+            ist3: 0,
+            ist4: 0,
+            ist5: 0,
+            ist6: 0,
+            ist7: 0,
+            reserved2: 0,
+            reserved3: 0,
+            io_map_base: 104,
+        }
+    }
+}
+
 const _: () = assert!(core::mem::size_of::<Tss>() == 104);
 
 #[repr(C)]
@@ -105,8 +127,37 @@ impl GdtEntry {
 }
 
 #[repr(C, align(16))]
+#[derive(Clone, Copy)]
 struct Gdt {
     entries: [GdtEntry; 7],
+}
+
+const fn standard_gdt() -> Gdt {
+    Gdt {
+        entries: [
+            GdtEntry::NULL,
+            GdtEntry::code64(),
+            GdtEntry::data(),
+            GdtEntry {
+                limit_low: 0xffff,
+                base_low: 0,
+                base_middle: 0,
+                access: 0xf2,
+                granularity: 0xcf,
+                base_high: 0,
+            },
+            GdtEntry {
+                limit_low: 0xffff,
+                base_low: 0,
+                base_middle: 0,
+                access: 0xfa,
+                granularity: 0x20,
+                base_high: 0,
+            },
+            GdtEntry::NULL,
+            GdtEntry::NULL,
+        ],
+    }
 }
 
 #[repr(C, align(16))]
@@ -137,31 +188,11 @@ static mut TSS: Tss = Tss {
     io_map_base: 104,
 };
 
-static mut GDT: Gdt = Gdt {
-    entries: [
-        GdtEntry::NULL,
-        GdtEntry::code64(),
-        GdtEntry::data(),
-        GdtEntry {
-            limit_low: 0xffff,
-            base_low: 0,
-            base_middle: 0,
-            access: 0xf2,
-            granularity: 0xcf,
-            base_high: 0,
-        },
-        GdtEntry {
-            limit_low: 0xffff,
-            base_low: 0,
-            base_middle: 0,
-            access: 0xfa,
-            granularity: 0x20,
-            base_high: 0,
-        },
-        GdtEntry::NULL,
-        GdtEntry::NULL,
-    ],
-};
+static mut GDT: Gdt = standard_gdt();
+static mut AP_GDTS: [Gdt; super::MAX_SUPPORTED_CPUS] =
+    [const { standard_gdt() }; super::MAX_SUPPORTED_CPUS];
+static mut AP_TSS: [Tss; super::MAX_SUPPORTED_CPUS] =
+    [const { Tss::empty() }; super::MAX_SUPPORTED_CPUS];
 
 global_asm!(
     r#"
@@ -214,6 +245,41 @@ pub fn init() {
     }
 }
 
+pub(super) fn initialize_application_processor(
+    logical_id: usize,
+    stack_tops: [u64; 6],
+) -> Result<(), &'static str> {
+    if logical_id == 0 || logical_id >= super::MAX_SUPPORTED_CPUS || stack_tops.contains(&0) {
+        return Err("invalid application-processor GDT/TSS configuration");
+    }
+
+    // SAFETY: Each application processor owns a distinct preallocated GDT/TSS
+    // slot; the BSP publishes its stack tops before sending INIT/SIPI.
+    unsafe {
+        let gdt = core::ptr::addr_of_mut!(AP_GDTS)
+            .cast::<Gdt>()
+            .add(logical_id);
+        let tss = core::ptr::addr_of_mut!(AP_TSS)
+            .cast::<Tss>()
+            .add(logical_id);
+        write_stack_tops_at(tss, stack_tops);
+        let tss_base = tss as u64;
+        (*gdt).entries[5] = GdtEntry::tss_low(tss_base);
+        (*gdt).entries[6] = GdtEntry::tss_high(tss_base);
+        let pointer = DescriptorPointer {
+            limit: (core::mem::size_of::<[GdtEntry; 7]>() - 1) as u16,
+            base: gdt as u64,
+        };
+        gdt_load(&pointer);
+        core::arch::asm!(
+            "ltr ax",
+            in("ax") TSS_SELECTOR,
+            options(nostack, preserves_flags),
+        );
+    }
+    Ok(())
+}
+
 /// Replaces bootstrap TSS stacks after guarded PMM stacks are mapped.
 ///
 /// # Safety
@@ -257,7 +323,11 @@ fn boot_stack_tops() -> [u64; 6] {
 }
 
 unsafe fn write_stack_tops(stack_tops: [u64; 6]) {
-    let tss = core::ptr::addr_of_mut!(TSS);
+    // SAFETY: The caller guarantees initialized TSS and serialized access.
+    unsafe { write_stack_tops_at(core::ptr::addr_of_mut!(TSS), stack_tops) };
+}
+
+unsafe fn write_stack_tops_at(tss: *mut Tss, stack_tops: [u64; 6]) {
     // SAFETY: The caller serializes access to this packed static TSS.
     unsafe {
         core::ptr::addr_of_mut!((*tss).rsp0).write_unaligned(stack_tops[0]);

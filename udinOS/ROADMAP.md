@@ -13,9 +13,13 @@ tersedia.
   dan kernel mencetak diagnostik melalui COM1.
 - **Fondasi CPU dan interrupt — gate QEMU terpenuhi.** GDT/TSS/IST, IDT dan
   diagnostik exception, xAPIC/IOAPIC dengan fallback PIC, PIT, timer Local APIC,
-  PS/2 keyboard/mouse, COM1 RX, dan RTC telah diuji di QEMU. Exception masih
-  fatal kecuali #PF yang cocok persis dengan probe permission boot; x2APIC dan
-  SMP belum tersedia. Validasi NMI/MCE fisik masih terbuka.
+  self-IPI xAPIC lokal, PS/2 keyboard/mouse, COM1 RX, dan RTC telah diuji di
+  QEMU. Exception masih fatal kecuali #PF yang cocok persis dengan probe
+  permission boot.   INIT/SIPI dan IPI lintas CPU kini lulus pada profil QEMU
+  empat- dan delapan-vCPU; AP juga menjalankan stress alokasi heap/stack 32
+  siklus secara serentak. Scheduler/pekerjaan kernel umum pada AP, migrasi
+  stack, transisi address space SMP, x2APIC, dan validasi NMI/MCE fisik masih
+  terbuka.
 - **Manajemen memori — higher-half kernel, kebijakan dasar PMM, dan VMM awal
   terverifikasi di QEMU.** ELF kernel dimuat di higher-half dengan izin
   RX/R/RW per-segmen; PMM mengelola Conventional dan Boot Services non-runtime
@@ -36,7 +40,9 @@ tersedia.
   kedua alias sebelum transisi; QEMU/OVMF memverifikasi mode BGR
   1280x800 dan alias UC pada jalur APIC/NX serta PIC/no-NX. Splash statis
   grafis/teks, scrollback, dan TTY kanonis terverifikasi; built-in `help`,
-  `clear`, dan `mem` diproses kernel. Ini belum shell umum. PCI memory BAR
+  `clear`, `mem`, dan `uptime` diproses kernel. `uptime` menggunakan counter
+  monotonic PIT IRQ0 bersama di jalur APIC/PIC dengan resolusi sekitar 10 ms.
+  Ini belum shell umum. PCI memory BAR
   terpasang yang berada di HHDM kini dipindai melalui configuration mechanism
   1 dan diberi UC pada kedua alias sebelum transisi; BAR prefetchable dapat
   dinaikkan ke WC hanya jika descriptor UEFI lengkap mendukung WC dan PAT
@@ -44,7 +50,15 @@ tersedia.
   diperlakukan sebagai capability; framebuffer juga tetap UC bila overlap
   dengan BAR non-prefetchable. QEMU APIC/NX dan PIC/no-NX memverifikasi fallback
   UC untuk framebuffer dan semua BAR serta boot sampai idle; WC belum terpilih
-  pada peta OVMF yang diuji. Descriptor ACPI Reclaim/NVS dan seluruh descriptor
+  pada peta OVMF yang diuji. PCI conventional capability lists kini diinventaris
+  dengan pointer aligned, bounds checks, dan cycle detection. Metadata MSI dan
+  MSI-X didekode read-only; rentang
+  table/PBA MSI-X divalidasi terhadap ukuran BAR tanpa mengakses tabel
+  perangkat atau mengaktifkan interrupt. Parser ACPI MCFG memeriksa checksum,
+  allocation, alignment, overflow, dan overlap. Untuk PCIe function terdeteksi,
+  halaman ECAM segment 0 dipetakan UC hanya bila tercakup descriptor UEFI
+  Reserved/MMIO; rantai extended capability dibatasi dan cycle-checked.
+  Descriptor ACPI Reclaim/NVS dan seluruh descriptor
   beratribut runtime atau bertipe EFI Runtime Services Code/Data kini memiliki
   cache selector bertipe: WB hanya jika capability WB UEFI mencakup descriptor,
   selain itu UC; alias aktif diverifikasi saat boot. OVMF APIC/NX dan PIC/no-NX
@@ -61,7 +75,14 @@ tersedia.
   alias.
   OVMF memverifikasi 92 selector WB untuk RAM pada jalur
   APIC/NX dan 86 pada PIC/no-NX; kedua jalur mencatat 0 selector UC dan 0
-  halaman kandidat tanpa WB. Fallback UC RAM belum dipicu. UEFI
+  halaman kandidat tanpa WB. Selector WB/UC RAM kini memakai helper bersama
+  yang diuji dengan descriptor sintetis: RAM tanpa WB memilih UC dan tetap
+  dikecualikan dari PMM; runtime/ACPI tidak dianggap RAM reclaimable. Ini
+  menguji keputusan policy. Probe QEMU terpisah mengubah kedua alias satu
+  frame PMM eksklusif WB→UC→WB, memverifikasi data di identity/HHDM, lalu
+  memulihkan WB sebelum frame dilepas. Probe ini menguji jalur page-table/
+  alias umum, bukan descriptor firmware RAM tanpa WB; fallback itu belum
+  dipicu oleh OVMF. UEFI
   `EfiUnusableMemoryType` kini dihapus dari alias identity/HHDM dan diverifikasi
   non-present; `EfiUnacceptedMemoryType` menggunakan perlindungan alias yang
   sama dan belum memiliki acceptance protocol. `EfiPersistentMemory` tetap
@@ -69,9 +90,22 @@ tersedia.
   UC. Peta OVMF tidak berisi descriptor unusable, unaccepted, atau persistent,
   sehingga jalur nyata jenis itu belum dipicu. `EfiMemoryMappedIOPortSpace`
   kini memakai kebijakan UC yang sama dengan MMIO, tetapi descriptor jenis 12
-  tidak muncul pada peta OVMF yang diuji; jenis reserved/device lain tetap
-  belum diklasifikasikan.
-  Driver PCI, ECAM/segmen lain, allocator stack umum, dan heap belum tersedia.
+  tidak muncul pada peta OVMF yang diuji. `EfiPalCode` kini tetap dikecualikan
+  dari PMM dan memakai WB hanya jika descriptor lengkap mendukung WB, selain
+  itu UC; descriptor jenis 13 juga tidak muncul pada peta OVMF. Reserved/device
+  type lain tetap belum diklasifikasikan.
+  Kernel kini memiliki heap fixed-capacity 4 MiB pada rentang higher-half,
+  kelas slab 16 B–2 KiB, alokasi rentang halaman first-fit untuk layout besar,
+  `GlobalAlloc`, guard page, serta penggunaan teruji `Box`/`Vec`/`Arc`/
+  `BTreeMap`. Heap dan allocator frame memakai `InterruptSpinLock`; perubahan
+  PMM/VMM/heap/stack mengikuti rank `KStack -> Heap -> VMM -> PMM`.
+  Allocator stack dinamis berkapasitas 64 slot dengan guard page, rollback,
+  generation handle, dan slot yang terikat permanen ke logical CPU pemilik.
+  QEMU empat/delapan CPU menjalankan siklus alokasi heap dan stack secara
+  serentak di AP. Ini bukan buddy allocator atau allocator virtual yang dapat
+  tumbuh; migrasi stack lintas-CPU dan shootdown TLB umum belum tersedia.
+  Driver PCI, pemindaian segmen nonzero, serta expansion ROM BAR tetap belum
+  tersedia.
 - **Framebuffer — handoff GOP dan boot splash tersedia.** Bootloader
   memvalidasi mode aktif; kernel memakai UC sebagai default dan hanya memilih
   WC jika seluruh descriptor MMIO framebuffer mengiklankan capability itu serta
@@ -86,24 +120,33 @@ tersedia.
   bold/reset, erase line/screen, serta cursor position/movement CSI `H`/`f`,
   `A`-`D`, `G`, dan `d`; extended color belum tersedia. Baris TTY diproses oleh
   built-in command dispatcher kernel
-  `help`, `clear`, dan `mem`; parser `no_std` diuji pada host. Ini belum
+  `help`, `clear`, `mem`, dan `uptime`; parser `no_std` diuji pada host.
+  `uptime` menggunakan clock monotonic dari PIT IRQ0 pada mode APIC maupun PIC,
+  dengan resolusi kira-kira 10 ms. Ini belum
   merupakan shell umum: belum ada argumen command, program, atau proses.
 - Belum ada scheduler/proses, user-space, syscall, storage/UdinFS, networking,
   shell user-space, atau GUI.
-- `make test` menjalankan host unit test bootloader map sizing, UBP, PMM, input,
-  PCI BAR decoding, shell parser, dan terminal. `make qemu-test` membangun image
-  lalu menjalankan QMP boot/interaksi untuk APIC/NX dan PIC/no-NX, termasuk
-  keyboard/TTY, clear framebuffer, COM1 RX, mouse, scrollback key events, serta
-  boot probes memori, PCI, cache, dan interrupt.
+- `make test` menjalankan host unit test bootloader map sizing, UBP, PMM dan
+  heap, input, PCI BAR decoding, shell parser, dan terminal. `make qemu-test`
+  membangun image lalu menjalankan QMP boot/interaksi untuk single-vCPU APIC,
+  empat- dan delapan-vCPU AP startup, serta PIC/no-NX, termasuk keyboard/TTY,
+  clear framebuffer, COM1 RX, mouse, scrollback key events, dan boot probes.
 
 **Titik lanjut:** perluas klasifikasi cache ke reserved/device ranges lain
 hanya dengan kontrak kepemilikan dan capability yang dapat dibuktikan; jangan
 menyimpulkan policy dari tipe reserved saja. Unusable/unaccepted memory
 dikecualikan dari alias kernel; protokol penerimaan unaccepted belum tersedia.
-Fallback UC teruji untuk `EfiReservedMemoryType`; uji fallback RAM serta WC
-framebuffer dan prefetchable PCI BAR pada firmware yang memicu jalur tersebut.
-Transisi identity map kini terverifikasi pada boot single-core QEMU; allocator stack
-untuk task/thread masa depan belum tersedia. TTY sudah terhubung ke built-in
+Fallback UC teruji untuk `EfiReservedMemoryType`; selector RAM tanpa WB dan
+transisi page-table/alias WB→UC→WB pada frame uji PMM terverifikasi secara
+sintetis. Integrasi fallback dengan descriptor firmware RAM tanpa WB serta WC
+framebuffer dan prefetchable PCI BAR masih menunggu firmware yang memicu
+jalurnya.
+Kebijakan `EfiPalCode` berbasis WB capability tersedia tetapi belum memiliki
+descriptor jenis 13 pada firmware yang diuji; jangan mengklaim penggunaan atau
+eksekusi PAL code.
+Transisi identity map diverifikasi sebelum AP dimulai; allocator stack ber-guard
+dan pengujian allocator lintas-AP kini tersedia, tetapi scheduler, migrasi stack,
+dan transisi address space SMP belum tersedia. TTY sudah terhubung ke built-in
 command kernel; perluas menjadi shell user-space hanya setelah proses, syscall,
 dan eksekusi program tersedia.
 Pertahankan baseline boot dan interrupt.
@@ -201,8 +244,9 @@ mencapai idle dan menunjukkan 63.737/63.738 frame PMM tersedia.
   yang memang tersedia; dokumentasikan perangkat yang diuji.
 
 **Gate QEMU terpenuhi:** boot dan uji terkontrol exception/IRQ tercatat; jalur
-APIC dan fallback berfungsi. Validasi fisik NMI/MCE, x2APIC, SMP, serta
-exception recovery tetap menjadi batas dukungan dan pekerjaan lanjutan.
+APIC dan fallback berfungsi. Startup AP dasar diuji terpisah pada gate terbatas
+di bawah. Validasi fisik NMI/MCE, x2APIC, eksekusi SMP umum, serta exception
+recovery tetap menjadi batas dukungan dan pekerjaan lanjutan.
 
 ### 3. Manajemen Memori — higher-half dan kebijakan dasar boot-tested; fase masih terbuka
 
@@ -221,7 +265,8 @@ exception recovery tetap menjadi batas dukungan dan pekerjaan lanjutan.
   boot info, GDT, dan page tables tetap reserved melalui tipe UEFI Loader.
 - PMM menggabungkan region bersebelahan, menolak overlap/double-free, serta
   mengecualikan frame fisik nol dan alamat di luar batas pemetaan 512 GiB.
-  Metadata saat ini memiliki kapasitas tetap.
+  Metadata saat ini memiliki kapasitas tetap. Akses PMM dilindungi
+  `InterruptSpinLock` ber-rank PMM; jalurnya tidak meminta alokasi heap.
 - VMM awal memetakan/menghapus halaman 4 KiB di address space aktif,
   menolak collision tanpa memutasi mapping, mengalokasikan page-table dari PMM,
   melakukan `invlpg`, membersihkan page-table kosong, dan mengembalikan
@@ -244,6 +289,11 @@ exception recovery tetap menjadi batas dukungan dan pekerjaan lanjutan.
   belum dipetakan; mapping ke alamat terdaftar ditolak sebelum alokasi tabel
   atau mutasi page table. Probe QEMU memverifikasi #PF non-present yang tepat
   serta tidak adanya perubahan jumlah frame pada percobaan mapping.
+- Lock PMM/VMM/heap/stack memakai `InterruptSpinLock` dengan rank per logical
+  CPU dan urutan satu arah `KStack -> Heap -> VMM -> PMM`; pelanggaran urutan
+  adalah fatal. PMM/VMM memakai metadata statis dan tidak meminta heap dari
+  critical section. Mutasi page-table diserialisasi, tetapi invalidasi TLB
+  tetap lokal; operasi address-space umum lintas-CPU belum didukung.
 - Stack bootstrap kernel 64 KiB dialokasikan dari PMM pada rentang virtual
   khusus, dengan guard page 4 KiB di bawahnya. Setiap halaman stack dipetakan
   writable dan NX saat CPU mendukungnya; boot menguji guard #PF dan akses
@@ -254,6 +304,13 @@ exception recovery tetap menjadi batas dukungan dan pekerjaan lanjutan.
   dan mapping, memverifikasi ulang pointer TSS, lalu menguji guard IST page
   fault sekali lagi untuk memastikan handler aktif memakai stack baru. Storage
   statis tetap menjadi fallback; ini belum menyediakan stack task/thread.
+- Allocator `KernelStack` kini menyediakan 64 slot virtual tetap dengan stride
+  128 KiB. Tiap slot menjaga halaman terbawah 4 KiB tetap unmapped dan
+  memetakan hingga 16 halaman stack writable/NX bila didukung. Top stack
+  16-byte aligned; token generation menolak double-free/stale handle.
+  Kegagalan PMM/VMM mengembalikan mapping/frame yang sudah dibuat dan guard.
+  Slot dinamis diikat ke logical CPU dan tidak boleh dimigrasikan; ini menjaga
+  reuse slot tetap pada TLB lokal karena shootdown TLB umum belum ada.
 - Cache policy MMIO mengatur PAT index 3 ke UC dan index 4 ke WC sambil
   mempertahankan index 0 WB. Descriptor UEFI tipe MMIO dan register LAPIC/IOAPIC
   diberi UC; PCI BAR prefetchable hanya dinaikkan ke WC jika seluruh rentang
@@ -299,15 +356,53 @@ exception recovery tetap menjadi batas dukungan dan pekerjaan lanjutan.
   broad writable dan bukan isolasi user-space.
 - Lanjutkan kebijakan MMIO/cache per-region untuk reserved/device range selain
   UEFI `EfiReservedMemoryType` yang belum terklasifikasi. Identity-map
-  transition telah selesai untuk jalur
-  single-core QEMU; transisi PCID/SMP belum didukung.
-- Tambahkan allocator heap/slab hanya setelah sumber frame dan pemetaan virtual
-  stabil. Aktifkan `alloc` setelah global allocator milik OS siap.
+  transition telah selesai untuk jalur single-core QEMU; PCID dan menjalankan
+  transisi setelah AP dimulai belum didukung.
+- **Heap bounded kini tersedia:** `alloc` di-build untuk target kernel
+  dan `GlobalAlloc` memakai rentang 4 MiB yang dipetakan saat boot, kelas slab
+  hingga 2 KiB, serta first-fit halaman kontigu untuk alokasi lebih besar.
+  Seluruh rentang diback permanen PMM. Akses paralel kini memakai heap-ranked
+  `InterruptSpinLock`; heap allocator sendiri tidak masuk ke VMM/PMM.
 - Tambahkan tes host untuk algoritma murni serta tes QEMU untuk alokasi,
   pembebasan, permission, dan kegagalan alokasi.
 
 **Gate:** tidak ada frame reserved yang dialokasikan sebagai bebas; mapping dan
 permission diuji; alokasi/pembebasan berulang tidak merusak kernel.
+
+**Progress heap/slab (`alloc`):** shared `no_std` allocator menggunakan kelas
+slab 16/32/64/128/256/512/1024/2048 byte dan pencarian first-fit untuk alokasi
+halaman besar yang mematuhi alignment. Heap virtual 4 MiB dimapping writable
+dan NX bila tersedia setelah AP resources disiapkan; halaman guard di ujung
+diuji dengan #PF non-present. `GlobalAlloc` mengembalikan null saat kapasitas
+habis, sementara `alloc_error_handler` melaporkan ukuran lalu menghentikan
+kernel secara eksplisit; deallocation invalid/double-free menghasilkan
+diagnostik fatal. Host tests memeriksa alignment, reuse, fragmentasi,
+out-of-memory, dan double-free. QEMU menguji hal tersebut bersama alokasi nyata
+`Box`, `Vec`, `Arc`, dan `BTreeMap`. `alloc` ditambahkan ke build-std untuk
+target custom. Gate heap bounded lulus pada APIC/NX, APIC empat/delapan CPU,
+dan PIC/no-NX. Ini bukan buddy allocator; rentang backing 4 MiB dipetakan
+permanen.
+
+**Progress lock SMP dan `KernelStack`:** urutan lock ber-rank
+`KStack -> Heap -> VMM -> PMM` diverifikasi saat boot; AP stress membuat
+`Box`/`Vec` dan mengalokasikan, menyentuh, lalu melepas stack ber-guard sebanyak
+32 siklus per AP. Host test mencakup rollback saat PMM OOM/VMM gagal,
+kapasitas 64 slot, reuse, serta double-free/stale token. Probe QEMU BSP
+memverifikasi #PF non-present guard, akses halaman stack terbawah dan puncak,
+serta alignment top 16-byte. Slot runtime dipin ke logical CPU pemilik untuk
+menghindari reuse lintas-core tanpa TLB shootdown. Batas ini tidak mendukung
+migrasi stack atau VMM address-space mutation umum ketika core lain dapat
+memegang terjemahan terkait.
+
+Gate implementasi lulus: `make test` (121 host tests),
+`cargo fmt --all -- --check`, `make build`, dan `make qemu-test`. Matriks
+QEMU/OVMF Q35 256 MiB
+meloloskan APIC/NX satu CPU, `-smp 4` (3 AP), `-smp 8` (7 AP), dan PIC/no-NX;
+dua profil SMP mengonfirmasi 32 siklus concurrent heap/stack per AP. Ini
+memvalidasi implementasi dan konfigurasi QEMU tersebut, bukan dukungan SMP
+umum atau hardware fisik. `make build` tidak menghasilkan warning compiler
+workspace; Cargo tetap menampilkan future-incompatibility notice dari build
+`core` toolchain karena target kernel menonaktifkan SSE.
 
 **Progress guarded boot stacks:** `make test` (52 host tests),
 `cargo fmt --all -- --check`, `make build`, dan `make image` lulus.
@@ -342,16 +437,69 @@ sesuai kontrak UBP. Hasil dan batas verifikasi ada di
 
 ### 4. Sinkronisasi, Timer, dan SMP
 
-- Rapikan abstraksi timer dan sumber waktu monotonic di atas timer yang sudah
-  tersedia.
-- Tambahkan primitive atomik dan lock dengan aturan interrupt/RAII yang jelas.
-- Siapkan data per-CPU dan IPI; implementasikan x2APIC bila dibutuhkan.
-- Boot AP dengan INIT/SIPI dan uji komunikasi, interrupt, serta sinkronisasi
-  antar-core setelah single-core stabil.
+- PIT IRQ0 kini menyediakan counter monotonic bersama untuk jalur APIC dan
+  fallback PIC; built-in `uptime` melaporkan waktu millisecond dengan resolusi
+  nominal sekitar 10 ms. Ini bukan high-resolution clock dan belum ada sleep,
+  timeout scheduler, atau clock berbasis TSC.
+- Progress 2026-12-09: `make qemu-test` mengonfirmasi sekurangnya 100 PIT ticks
+  pada APIC/NX dan PIC/no-NX, menguji konversi waktu terhadap divisor PIT, dan
+  memastikan dua pembacaan command `uptime` meningkat di tiap profil.
+- `time::monotonic_snapshot()` mengambil counter sekali lalu mengembalikan
+  pasangan tick PIT dan millisecond yang dihitung dari sampel yang sama. Probe
+  boot dan built-in `uptime` memakai API ini agar dua field tidak berasal dari
+  pembacaan waktu yang berbeda.
+- Progress snapshot: QEMU memvalidasi konversi pasangan tick/waktu pada marker
+  boot dan output `uptime`, serta memastikan pembacaan berikutnya meningkat
+  pada APIC/NX dan PIC/no-NX.
+- Sumber waktu masih PIT; ini belum abstraksi beberapa clock source, high-
+  resolution timer, deadline, sleep, atau scheduler timeout.
+- `kernel/src/sync.rs` menyediakan `InterruptSpinLock<T>` dengan akuisisi
+  atomik, guard RAII yang tidak dapat dipindah CPU, dan pemulihan status IF
+  sebelumnya. Guard menonaktifkan interrupt maskable lokal sampai lock dilepas.
+- Progress IRQ-safe lock: smoke test boot mengulang 32 akuisisi dengan IF awal
+  mati dan 32 dengan IF awal hidup, memeriksa nilai terlindungi serta status IF
+  saat guard aktif/setelah drop. `make qemu-test` meloloskan APIC/NX dan
+  PIC/no-NX. Ini belum menguji kontensi multi-core atau penggunaan lock oleh ISR;
+  lock non-reentrant dan tidak boleh dipakai dari NMI/MCE handler.
+- Vector xAPIC 70 kini mengirim self-IPI fixed-delivery dengan polling ICR
+  berbatas, lalu handler menghitung dan meng-EOI interrupt tersebut.
+- Progress self-IPI: `make qemu-test` memverifikasi tepat satu delivery pada
+  APIC/NX dalam dua matriks berurutan; PIC/no-NX secara eksplisit melewati probe
+  karena tidak memakai APIC. Ini hanya membuktikan local delivery pada satu CPU,
+  bukan komunikasi antar-CPU.
+- Persiapan AP mengalokasikan enam stack berjaga per AP, GDT/TSS khusus per
+  logical CPU, record CPU-local GS, dan trampoline SIPI executable di bawah
+  1 MiB. Trampoline mengaktifkan long mode memakai root page table hasil salinan
+  di bawah 4 GiB; frame low-memory direservasi sebelum alokasi stack agar
+  persiapan tujuh AP tidak menghabiskan area trampoline. AP hanya dimulai setelah
+  transisi identity-map BSP selesai. Implementasi dibatasi delapan CPU total dan
+  xAPIC ID yang dapat diarahkan.
+- `arch/percpu.rs` menyediakan 256 slot CPU-local terpisah per cache line.
+  Bootstrap CPU mengisi logical ID 0, APIC ID bila tersedia, online state, dan
+  `IA32_GS_BASE`; accessor memvalidasi rentang, alignment, self-pointer, dan
+  status online.
+- Progress CPU-local: dua matriks QEMU berurutan pada APIC/NX dan PIC/no-NX
+  memverifikasi record BSP melalui GS, lalu menguji penolakan self-pointer
+  unaligned dan one-past-end sebelum memulihkan pointer valid. AP sekarang
+  menginisialisasi slot sendiri sebelum dipublikasikan online.
+- Parser MADT kini menolak processor UID/APIC ID yang duplikat, flags reserved,
+  dan APIC BSP yang tidak tercantum enabled. QEMU stability matrix memeriksa
+  inventori 1, 4, dan 8 CPU serta memverifikasi AP startup pada profil multi-CPU.
+  Probe boot menguji validator untuk UID/APIC ID duplikat dan flags
+  enabled/online-capable/reserved.
+- Progress topology/startup: profil single-vCPU mencocokkan inventaris satu
+  CPU dan melaporkan skip AP; `-smp 4` menyalakan tiga AP dan `-smp 8`
+  menyalakan tujuh AP secara berurutan. Kedua profil memverifikasi logical/APIC
+  identity, acknowledgement IPI AP→BSP, dan satu IPI terarah BSP→setiap AP.
+  Profil PIC/no-NX tetap melaporkan skip APIC secara eksplisit.
 
-**Gate:** SMP dinyatakan tersedia hanya setelah tes multi-core berulang lolos,
-termasuk isolasi state per-CPU dan komunikasi IPI. Jika belum, sistem tetap
-single-core secara eksplisit.
+**Gate terbatas terpenuhi:** startup AP dan IPI xAPIC dasar telah diverifikasi
+berulang di QEMU sampai batas delapan CPU. AP menjalankan stress heap dan stack
+ber-guard sebelum kembali parkir pada `sti; hlt`. Ini belum menyatakan dukungan
+SMP umum: scheduler/driver dan interrupt handler belum menjalankan beban kernel
+umum pada AP, stack tidak boleh bermigrasi, dan perubahan address-space umum
+belum memiliki TLB shootdown. x2APIC dan validasi perangkat fisik juga belum
+tercakup.
 
 ### 5. Arsitektur Driver dan Enumerasi Perangkat
 
@@ -359,6 +507,25 @@ single-core secara eksplisit.
   probing perangkat dari penggunaan driver.
 - Implementasikan enumerasi PCI/PCIe, BAR, interrupt MSI/MSI-X yang aman, dan
   fondasi DMA.
+- Progress inventaris PCI: parser `no_std` memvalidasi ACPI MCFG (checksum,
+  rentang bus, alignment, batas kapasitas, overflow, dan overlap) dan
+  menghitung alamat ECAM. Kernel memakai ECAM hanya untuk PCIe functions pada
+  segment 0 yang terdeteksi lewat configuration mechanism 1; tiap halaman
+  harus tercakup UEFI Reserved/MMIO dan dipetakan UC sebelum akses. Parser
+  extended capability menerima rentang 4 KiB, alignment, header/version, dan
+  siklus secara bounded, lalu melaporkan ID/version/offset setiap header valid.
+  QEMU menambahkan PCIe root port khusus pada profil APIC untuk menguji
+  MCFG/ECAM dan menemukan dua extended capabilities tanpa malformed chain.
+  PIC/no-NX tidak menambahkan root port karena model QEMU
+  memerlukan MSI-X yang tidak didukung PIC; jalur PIC tetap memvalidasi boot
+  dan MCFG tetapi tidak mengakses ECAM function.
+- Progress inventaris capability PCI: parser `no_std` menelusuri conventional
+  capability list secara bounded, memvalidasi layout MSI/MME dan MSI-X, lalu
+  mencatat control fields serta lokasi table/PBA tanpa mengubah register
+  capability/interrupt. Ukuran/rentang MSI-X diverifikasi terhadap BAR yang
+  telah diukur. QEMU memvalidasi format metadata dan menolak data malformed.
+  Profil APIC menguji MSI dan MSI-X metadata dari root port virtual; MSI/MSI-X
+  tidak diaktifkan. Routing/enabling MSI/MSI-X dan DMA belum diimplementasikan.
 - Pertahankan serial, PS/2, timer, dan RTC sebagai driver awal; tambahkan
   framebuffer/GOP dan Virtio sesuai kebutuhan QEMU.
 - Uji kegagalan inisialisasi: perangkat tidak dikenal atau konfigurasi tidak
@@ -429,8 +596,8 @@ memiliki aturan lifecycle dan error yang teruji.
   menavigasi riwayat, dan output baru mengembalikan tampilan ke baris aktif.
   TTY kanonis mengedit baris hingga 128 byte, mengubah Tab menjadi satu spasi,
   dan menaruh hingga 8 baris selesai ke antrean; Enter menyerahkan baris dan
-  menampilkan prompt baru. Kernel menjalankan built-in `help`, `clear`, dan
-  `mem`; perintah tak dikenal dan argumen yang tidak didukung dilaporkan.
+  menampilkan prompt baru. Kernel menjalankan built-in `help`, `clear`, `mem`,
+  dan `uptime`; perintah tak dikenal dan argumen yang tidak didukung dilaporkan.
   `clear` hanya menghapus konsol framebuffer. Host tests memeriksa parser dan
   QEMU APIC/NX menguji dispatch lewat input keyboard; QEMU PIC/no-NX mencapai
   idle. Ini bukan shell umum: proses, argumen, dan program user-space belum
@@ -462,8 +629,8 @@ error, dan dapat memulai proses pengguna.
 
 - Implementasikan shell dengan tokenizer/parser, perintah, argumen, cwd,
   environment, exit status, dan eksekusi program.
-- Built-in command kernel `help`/`clear`/`mem` sudah tersedia sebagai tahap
-  awal dan bukan pengganti shell user-space.
+- Built-in command kernel `help`/`clear`/`mem`/`uptime` sudah tersedia sebagai
+  tahap awal dan bukan pengganti shell user-space.
 - Tambahkan redirection/pipeline/background hanya setelah proses, file, dan IPC
   terkait siap.
 - Bangun utilitas file/sistem yang diperlukan penggunaan harian.

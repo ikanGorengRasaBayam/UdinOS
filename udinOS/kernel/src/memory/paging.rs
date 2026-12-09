@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Udin OS Contributors
 
+use crate::sync::{InterruptSpinLock, VMM_LOCK_RANK};
 use core::sync::atomic::{AtomicBool, Ordering};
 use udin_memory::{GuardPageError, GuardPageRegistry};
 
@@ -28,7 +29,7 @@ const IA32_PAT_MSR: u32 = 0x277;
 const CR0_WRITE_PROTECT: u64 = 1 << 16;
 const CR4_PAGE_GLOBAL: u64 = 1 << 7;
 const CR4_PCIDE: u64 = 1 << 17;
-const VMM_TEST_ADDRESS: u64 = 0xffff_9000_0000_0000;
+const VMM_TEST_ADDRESS: u64 = 0xffff_9000_0040_1000;
 const IDENTITY_MAP_PROBE_VALUE: u64 = 0x4944_454e_5449_5459;
 const POST_TRANSITION_VMM_PROBE_VALUE: u64 = 0x564d_4d5f_4848_444d;
 
@@ -37,6 +38,11 @@ static PAT_ENABLED: AtomicBool = AtomicBool::new(false);
 static HHDM_ACTIVE: AtomicBool = AtomicBool::new(false);
 static IDENTITY_MAP_ACTIVE: AtomicBool = AtomicBool::new(true);
 static mut GUARD_PAGES: GuardPageRegistry = GuardPageRegistry::empty();
+static VMM_LOCK: InterruptSpinLock<()> = InterruptSpinLock::new_ranked((), VMM_LOCK_RANK);
+
+pub(crate) fn nx_enabled() -> bool {
+    NX_ENABLED.load(Ordering::Acquire)
+}
 
 #[used]
 static RODATA_PERMISSION_PROBE: u64 = 0x524f_4441_5441_5445;
@@ -78,6 +84,12 @@ enum CachePolicy {
     WriteCombining,
 }
 
+#[derive(Clone, Copy)]
+enum CacheRangeAccess {
+    Reserved,
+    OwnedProbeFrame,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PagingError {
     NonCanonicalAddress,
@@ -94,6 +106,7 @@ pub enum PagingError {
     UnsupportedPatLayout,
     UnsupportedCachePolicy,
     InvalidMmioRange,
+    InvalidRamDescriptor,
     MmioOverlapsManagedMemory,
     UnusableMemoryOverlapsManagedMemory,
     MmioNotMapped,
@@ -112,6 +125,7 @@ pub fn initialize(entries: &[udin_ubp::MemoryMapEntry]) -> Result<bool, PagingEr
     initialize_hhdm(nx_enabled)?;
     apply_uefi_mmio_policy(entries)?;
     apply_uefi_ram_cache_policy(entries)?;
+    verify_ram_cache_policy_transition()?;
     apply_uefi_reserved_memory_cache_policy(entries)?;
     apply_uefi_unusable_memory_policy(entries)?;
     verify_hhdm()?;
@@ -201,9 +215,11 @@ fn apply_uefi_mmio_policy(entries: &[udin_ubp::MemoryMapEntry]) -> Result<(), Pa
 fn apply_uefi_ram_cache_policy(entries: &[udin_ubp::MemoryMapEntry]) -> Result<(), PagingError> {
     let (mut write_back_ranges, mut uncached_ranges) = (0u64, 0u64);
     for entry in entries {
-        if !udin_memory::is_pmm_candidate(entry, true) {
+        let cache_policy = udin_memory::reclaimable_ram_cache_policy(entries, entry)
+            .map_err(|_| PagingError::InvalidRamDescriptor)?;
+        let Some(cache_policy) = cache_policy else {
             continue;
-        }
+        };
         let length = entry
             .page_count
             .checked_mul(PAGE_SIZE)
@@ -218,21 +234,17 @@ fn apply_uefi_ram_cache_policy(entries: &[udin_ubp::MemoryMapEntry]) -> Result<(
             continue;
         }
 
-        let write_back_supported = udin_ubp::memory_range_has_cache_capability(
-            entries,
-            entry.typ,
-            entry.physical_start,
-            length,
-            udin_ubp::EFI_MEMORY_ATTRIBUTE_WB,
-        );
-        if write_back_supported {
-            verify_write_back_ram_aliases(start, end)?;
-            write_back_ranges += 1;
-        } else {
-            // SAFETY: PMM excludes reclaimable RAM without WB capability, so
-            // this reserved in-HHDM range cannot contain an allocated frame.
-            unsafe { set_cache_policy_range(start, end - start, CachePolicy::Uncached) }?;
-            uncached_ranges += 1;
+        match cache_policy {
+            udin_memory::ReclaimableRamCachePolicy::WriteBack => {
+                verify_write_back_ram_aliases(start, end)?;
+                write_back_ranges += 1;
+            }
+            udin_memory::ReclaimableRamCachePolicy::Uncached => {
+                // SAFETY: PMM excludes reclaimable RAM without WB capability,
+                // so this reserved in-HHDM range cannot contain an allocated frame.
+                unsafe { set_cache_policy_range(start, end - start, CachePolicy::Uncached) }?;
+                uncached_ranges += 1;
+            }
         }
     }
 
@@ -241,6 +253,96 @@ fn apply_uefi_ram_cache_policy(entries: &[udin_ubp::MemoryMapEntry]) -> Result<(
     crate::serial::write_raw(" WB verified, ");
     crate::write_decimal(uncached_ranges);
     crate::serial::write_raw(" UC configured\n");
+    Ok(())
+}
+
+fn verify_ram_cache_policy_transition() -> Result<(), PagingError> {
+    if !HHDM_ACTIVE.load(Ordering::Acquire) || !IDENTITY_MAP_ACTIVE.load(Ordering::Acquire) {
+        return Err(PagingError::VerificationFailed);
+    }
+
+    // SAFETY: Boot is single-core with interrupts disabled; this frame is
+    // retained exclusively until its cache policy has been restored to WB.
+    let frame = unsafe { super::allocate_frame() }.ok_or(PagingError::OutOfMemory)?;
+    let Some(hhdm_address) = physical_to_virtual(frame) else {
+        // SAFETY: The allocated frame has not been exposed.
+        unsafe { super::free_frame(frame) }.map_err(|_| PagingError::AllocatorFailure)?;
+        return Err(PagingError::PhysicalAddressOutOfRange);
+    };
+    let test_value = 0x4341_4348_4550_5242u64;
+    // SAFETY: Both aliases map this newly allocated WB-capable PMM frame.
+    unsafe { core::ptr::write_volatile(frame as *mut u64, test_value) };
+
+    let root = read_cr3() & ADDRESS_MASK;
+    // Test cache selectors independently from existing alias execute permissions.
+    let check_nx = false;
+    let aliases_are_wb =
+        cache_alias_has_policy(root, frame, frame, check_nx, CachePolicy::WriteBack)
+            && cache_alias_has_policy(root, hhdm_address, frame, check_nx, CachePolicy::WriteBack);
+    if !aliases_are_wb {
+        crate::serial::write_raw("Synthetic cache policy transition failed: initial WB aliases\n");
+        return Err(PagingError::VerificationFailed);
+    }
+
+    let uncached_result =
+        match unsafe { set_cache_policy_probe_frame(frame, CachePolicy::Uncached) } {
+            Ok(()) => {
+                let aliases_are_uc =
+                    cache_alias_has_policy(root, frame, frame, check_nx, CachePolicy::Uncached)
+                        && cache_alias_has_policy(
+                            root,
+                            hhdm_address,
+                            frame,
+                            check_nx,
+                            CachePolicy::Uncached,
+                        );
+                // SAFETY: Cache policy was transitioned and both aliases remain mapped.
+                let identity_value = unsafe { core::ptr::read_volatile(frame as *const u64) };
+                // SAFETY: The HHDM alias remains mapped to this exclusively owned frame.
+                let hhdm_value = unsafe { core::ptr::read_volatile(hhdm_address as *const u64) };
+                if aliases_are_uc && identity_value == test_value && hhdm_value == test_value {
+                    Ok(())
+                } else {
+                    crate::serial::write_raw(
+                        "Synthetic cache policy transition failed: UC alias/content verification\n",
+                    );
+                    Err(PagingError::VerificationFailed)
+                }
+            }
+            Err(error) => {
+                crate::serial::write_raw(
+                    "Synthetic cache policy transition failed: UC mapping operation\n",
+                );
+                Err(error)
+            }
+        };
+
+    // Restore WB even when the UC transition or its verification failed.
+    // SAFETY: This probe still owns the allocated frame exclusively.
+    if let Err(error) = unsafe { set_cache_policy_probe_frame(frame, CachePolicy::WriteBack) } {
+        crate::serial::write_raw("Synthetic cache policy transition failed: WB restoration\n");
+        return Err(error);
+    }
+    let aliases_are_wb =
+        cache_alias_has_policy(root, frame, frame, check_nx, CachePolicy::WriteBack)
+            && cache_alias_has_policy(root, hhdm_address, frame, check_nx, CachePolicy::WriteBack);
+    // SAFETY: Both aliases remain mapped after the WB restoration.
+    let identity_value = unsafe { core::ptr::read_volatile(frame as *const u64) };
+    // SAFETY: The HHDM alias remains mapped to this exclusively owned frame.
+    let hhdm_value = unsafe { core::ptr::read_volatile(hhdm_address as *const u64) };
+    if !aliases_are_wb || identity_value != test_value || hhdm_value != test_value {
+        crate::serial::write_raw(
+            "Synthetic cache policy transition failed: restored WB verification\n",
+        );
+        return Err(PagingError::VerificationFailed);
+    }
+
+    // SAFETY: WB is restored and the frame is no longer accessed by this probe.
+    unsafe { super::free_frame(frame) }.map_err(|_| PagingError::AllocatorFailure)?;
+    uncached_result?;
+    crate::serial::write_raw(
+        "Synthetic cache policy transition: PMM frame WB->UC->WB verified on both aliases\n",
+    );
     Ok(())
 }
 
@@ -291,17 +393,19 @@ fn apply_uefi_reserved_memory_cache_policy(
     entries: &[udin_ubp::MemoryMapEntry],
 ) -> Result<(), PagingError> {
     let (mut reserved_wb, mut reserved_uc) = (0u64, 0u64);
+    let (mut pal_code_wb, mut pal_code_uc) = (0u64, 0u64);
     let (mut persistent_wb, mut persistent_uc) = (0u64, 0u64);
     let (mut acpi_wb, mut acpi_uc, mut runtime_wb, mut runtime_uc) = (0u64, 0u64, 0u64, 0u64);
     for entry in entries {
         let is_runtime_memory = udin_ubp::is_runtime_memory_descriptor(entry);
         let is_uefi_reserved = entry.typ == udin_ubp::EFI_MEMORY_TYPE_RESERVED;
+        let is_pal_code = entry.typ == udin_ubp::EFI_MEMORY_TYPE_PAL_CODE;
         let is_acpi = matches!(
             entry.typ,
             udin_ubp::EFI_MEMORY_TYPE_ACPI_RECLAIM | udin_ubp::EFI_MEMORY_TYPE_ACPI_NVS
         );
         let is_persistent = entry.typ == udin_ubp::EFI_MEMORY_TYPE_PERSISTENT;
-        if !is_uefi_reserved && !is_acpi && !is_runtime_memory && !is_persistent {
+        if !is_uefi_reserved && !is_pal_code && !is_acpi && !is_runtime_memory && !is_persistent {
             continue;
         }
         let length = entry
@@ -343,6 +447,11 @@ fn apply_uefi_reserved_memory_cache_policy(
                 true => reserved_wb += 1,
                 false => reserved_uc += 1,
             }
+        } else if is_pal_code {
+            match write_back_supported {
+                true => pal_code_wb += 1,
+                false => pal_code_uc += 1,
+            }
         } else if is_persistent {
             match write_back_supported {
                 true => persistent_wb += 1,
@@ -361,6 +470,11 @@ fn apply_uefi_reserved_memory_cache_policy(
     crate::serial::write_raw(" WB, ");
     crate::write_decimal(reserved_uc);
     crate::serial::write_raw(" UC aliases verified\n");
+    crate::serial::write_raw("UEFI PAL-code cache policy: ");
+    crate::write_decimal(pal_code_wb);
+    crate::serial::write_raw(" WB, ");
+    crate::write_decimal(pal_code_uc);
+    crate::serial::write_raw(" UC aliases verified; PMM excluded\n");
     crate::serial::write_raw("UEFI persistent-memory cache policy: ");
     crate::write_decimal(persistent_wb);
     crate::serial::write_raw(" WB, ");
@@ -468,6 +582,46 @@ pub fn physical_to_virtual(physical_address: u64) -> Option<u64> {
     } else {
         None
     }
+}
+
+/// Maps one executable identity page for an AP SIPI trampoline.
+///
+/// # Safety
+/// The caller must pass an allocated page below 1 MiB, keep interrupts
+/// disabled, and ensure no application processor is running.
+pub(crate) unsafe fn map_ap_trampoline(physical_address: u64) -> Result<(), PagingError> {
+    if physical_address >= 0x10_0000 {
+        return Err(PagingError::PhysicalAddressOutOfRange);
+    }
+    // SAFETY: The caller owns the low-memory page and boot is still serialized.
+    unsafe { map_page(physical_address, physical_address, PageFlags::READ_ONLY) }
+}
+
+/// Clones the active PML4 into a frame addressable by the 32-bit SIPI path.
+///
+/// # Safety
+/// The caller must keep interrupts disabled, ensure no other CPU can modify
+/// page tables, and retain the returned frame for the lifetime of APs.
+pub(crate) unsafe fn clone_active_root_below_4g() -> Result<u64, PagingError> {
+    let active_root = read_cr3() & ADDRESS_MASK;
+    let root_frame =
+        unsafe { super::allocate_frame_below(1u64 << 32) }.ok_or(PagingError::OutOfMemory)?;
+    let Some(source) = physical_to_virtual(active_root) else {
+        // SAFETY: The new root frame has not been exposed.
+        unsafe { super::free_frame(root_frame) }.map_err(|_| PagingError::AllocatorFailure)?;
+        return Err(PagingError::PhysicalAddressOutOfRange);
+    };
+    let Some(destination) = physical_to_virtual(root_frame) else {
+        // SAFETY: The new root frame has not been exposed.
+        unsafe { super::free_frame(root_frame) }.map_err(|_| PagingError::AllocatorFailure)?;
+        return Err(PagingError::PhysicalAddressOutOfRange);
+    };
+
+    // SAFETY: Both addresses are mapped HHDM aliases of distinct 4 KiB frames.
+    unsafe {
+        core::ptr::copy_nonoverlapping(source as *const u64, destination as *mut u64, ENTRY_COUNT);
+    }
+    Ok(root_frame)
 }
 
 /// Removes the first 512 GiB identity mapping after the kernel has moved to
@@ -589,8 +743,8 @@ pub(crate) fn initialize_framebuffer(
 /// framebuffer range and the configured PAT provides a WC entry.
 ///
 /// # Safety
-/// The caller must serialize page-table access, keep interrupts disabled, and
-/// ensure no other CPU can access the address space concurrently.
+/// The caller must ensure no other CPU accesses the framebuffer while its
+/// cache policy is changed. The VMM lock serializes page-table metadata.
 pub(crate) unsafe fn try_enable_framebuffer_write_combining(
     framebuffer: udin_ubp::FramebufferInfo,
     entries: &[udin_ubp::MemoryMapEntry],
@@ -622,9 +776,9 @@ pub(crate) unsafe fn try_enable_framebuffer_write_combining(
 /// descriptor advertises that capability and PAT is configured.
 ///
 /// # Safety
-/// The caller must own or otherwise be authorized to change the device range,
-/// serialize page-table access, keep interrupts disabled, and ensure no other
-/// CPU can access the address space concurrently.
+/// The caller must own or otherwise be authorized to change the device range
+/// and ensure no other CPU accesses it while its cache policy is changed. The
+/// VMM lock serializes page-table metadata.
 pub(crate) unsafe fn try_enable_write_combining_range(
     physical_start: u64,
     length: u64,
@@ -661,12 +815,12 @@ pub(crate) unsafe fn try_enable_write_combining_range(
 /// Marks a reserved physical range and its active aliases as uncached.
 ///
 /// # Safety
-/// The caller must pass a reserved MMIO or MMIO port-space range below
-/// `HHDM_SIZE`, serialize page-table access, keep interrupts disabled, and
-/// ensure no other CPU can access the address space concurrently.
+/// The caller must pass an authorized reserved MMIO or MMIO port-space range
+/// below `HHDM_SIZE` and ensure no other CPU accesses it during the update. The
+/// VMM lock serializes page-table metadata.
 pub(crate) unsafe fn set_mmio_range(physical_start: u64, length: u64) -> Result<(), PagingError> {
-    // SAFETY: The caller guarantees this reserved device range is serialized
-    // and that no other CPU can access the address space concurrently.
+    // SAFETY: The caller guarantees the range is reserved and unused by other
+    // CPUs during this cache-policy update.
     unsafe { set_cache_policy_range(physical_start, length, CachePolicy::Uncached) }
 }
 
@@ -674,6 +828,25 @@ unsafe fn set_cache_policy_range(
     physical_start: u64,
     length: u64,
     policy: CachePolicy,
+) -> Result<(), PagingError> {
+    let _vmm = VMM_LOCK.lock();
+    unsafe {
+        set_cache_policy_range_inner(physical_start, length, policy, CacheRangeAccess::Reserved)
+    }
+}
+
+unsafe fn set_cache_policy_probe_frame(frame: u64, policy: CachePolicy) -> Result<(), PagingError> {
+    let _vmm = VMM_LOCK.lock();
+    unsafe {
+        set_cache_policy_range_inner(frame, PAGE_SIZE, policy, CacheRangeAccess::OwnedProbeFrame)
+    }
+}
+
+unsafe fn set_cache_policy_range_inner(
+    physical_start: u64,
+    length: u64,
+    policy: CachePolicy,
+    access: CacheRangeAccess,
 ) -> Result<(), PagingError> {
     if policy == CachePolicy::WriteCombining && !PAT_ENABLED.load(Ordering::Acquire) {
         return Err(PagingError::UnsupportedCachePolicy);
@@ -692,10 +865,20 @@ unsafe fn set_cache_policy_range(
     {
         return Err(PagingError::InvalidMmioRange);
     }
-    // SAFETY: Cache policy ranges are changed during serialized,
-    // interrupt-disabled boot after PMM initialization.
-    if unsafe { super::overlaps_managed_range(physical_start, physical_end) } {
-        return Err(PagingError::MmioOverlapsManagedMemory);
+    // SAFETY: The VMM lock is held and the PMM API serializes allocator access.
+    let overlaps_managed = unsafe { super::overlaps_managed_range(physical_start, physical_end) };
+    match access {
+        CacheRangeAccess::Reserved if overlaps_managed => {
+            return Err(PagingError::MmioOverlapsManagedMemory);
+        }
+        CacheRangeAccess::OwnedProbeFrame
+            if length != PAGE_SIZE
+                || !overlaps_managed
+                || !unsafe { super::is_frame_allocated(physical_start) } =>
+        {
+            return Err(PagingError::VerificationFailed);
+        }
+        _ => {}
     }
 
     let root = read_cr3() & ADDRESS_MASK;
@@ -1128,10 +1311,21 @@ fn alias_is_unmapped(root: u64, virtual_address: u64) -> bool {
 /// Adds a 4 KiB mapping to the active address space.
 ///
 /// # Safety
-/// The caller must serialize page-table and PMM access, keep interrupts disabled,
-/// and ensure no other CPU can access this address space concurrently. The
-/// physical frame must be allocated or intentionally reserved for this mapping.
+/// The caller must own or reserve the physical frame and ensure no other CPU
+/// relies on a stale translation for this virtual address. The VMM lock
+/// serializes page-table/PMM metadata and masks local maskable interrupts;
+/// `invlpg` invalidation is local to the calling CPU.
 pub(crate) unsafe fn map_page(
+    virtual_address: u64,
+    physical_address: u64,
+    flags: PageFlags,
+) -> Result<(), PagingError> {
+    let _vmm = VMM_LOCK.lock();
+    // SAFETY: The lock serializes all page-table and PMM operations in this VMM path.
+    unsafe { map_page_locked(virtual_address, physical_address, flags) }
+}
+
+unsafe fn map_page_locked(
     virtual_address: u64,
     physical_address: u64,
     flags: PageFlags,
@@ -1152,8 +1346,7 @@ pub(crate) unsafe fn map_page(
         missing_tables,
         &mut allocated,
         || {
-            // SAFETY: VMM callers serialize access with interrupts disabled on
-            // the single bootstrap CPU.
+            // SAFETY: The VMM lock serializes this nested PMM frame allocation.
             unsafe { super::allocate_frame() }
         },
         |frame| {
@@ -1203,9 +1396,16 @@ pub(crate) unsafe fn map_page(
 /// Reserves an unmapped virtual page so future mappings cannot consume it.
 ///
 /// # Safety
-/// The caller must serialize page-table and guard-registry access, keep
-/// interrupts disabled, and ensure no other CPU can access this address space.
+/// The caller must ensure the address is reserved for an unmapped guard and
+/// not being concurrently used. The VMM lock serializes page-table and
+/// registry metadata and masks local maskable interrupts.
 pub(crate) unsafe fn reserve_guard_page(virtual_address: u64) -> Result<(), PagingError> {
+    let _vmm = VMM_LOCK.lock();
+    // SAFETY: The lock serializes the page table and guard registry.
+    unsafe { reserve_guard_page_locked(virtual_address) }
+}
+
+unsafe fn reserve_guard_page_locked(virtual_address: u64) -> Result<(), PagingError> {
     if !is_canonical(virtual_address) {
         return Err(PagingError::NonCanonicalAddress);
     }
@@ -1220,8 +1420,8 @@ pub(crate) unsafe fn reserve_guard_page(virtual_address: u64) -> Result<(), Pagi
         Err(error) => return Err(error),
     }
 
-    // SAFETY: The caller guarantees exclusive access to the single-core
-    // registry, and the page-table check above proved the address is unmapped.
+    // SAFETY: The VMM lock guarantees exclusive registry access, and the
+    // page-table check above proved the address is unmapped.
     unsafe { &mut *core::ptr::addr_of_mut!(GUARD_PAGES) }
         .reserve(virtual_address)
         .map_err(PagingError::GuardPageRegistry)
@@ -1230,29 +1430,40 @@ pub(crate) unsafe fn reserve_guard_page(virtual_address: u64) -> Result<(), Pagi
 /// Releases a guard-page reservation without mapping the page.
 ///
 /// # Safety
-/// The caller must serialize guard-registry access, keep interrupts disabled,
-/// and ensure no other CPU can access this address space.
+/// The caller must own the guard reservation and ensure no user relies on it
+/// concurrently. The VMM lock serializes registry metadata.
 pub(crate) unsafe fn release_guard_page(virtual_address: u64) -> Result<(), PagingError> {
-    // SAFETY: The caller guarantees exclusive access to the single-core
-    // registry.
+    let _vmm = VMM_LOCK.lock();
+    // SAFETY: The lock serializes the guard registry.
+    unsafe { release_guard_page_locked(virtual_address) }
+}
+
+unsafe fn release_guard_page_locked(virtual_address: u64) -> Result<(), PagingError> {
+    // SAFETY: The VMM lock guarantees exclusive access to the registry.
     unsafe { &mut *core::ptr::addr_of_mut!(GUARD_PAGES) }
         .release(virtual_address)
         .map_err(PagingError::GuardPageRegistry)
 }
 
 fn guard_page_is_reserved(virtual_address: u64) -> bool {
-    // SAFETY: All accesses to this registry occur during single-core,
-    // interrupt-disabled VMM operations.
+    // SAFETY: All accesses to this registry occur during VMM-locked operations.
     unsafe { &*core::ptr::addr_of!(GUARD_PAGES) }.contains(virtual_address)
 }
 
 /// Removes a 4 KiB mapping from the active address space.
 ///
 /// # Safety
-/// The caller must serialize page-table and PMM access, keep interrupts disabled,
-/// ensure no other CPU can access this address space, and ensure the returned
-/// physical frame is no longer in use before freeing it.
+/// The caller must ensure no other CPU can access or retain a translation for
+/// this address, and must keep the returned frame alive until all users are
+/// done. The VMM lock serializes page-table/PMM metadata and masks local
+/// maskable interrupts; TLB invalidation is local to the calling CPU.
 pub(crate) unsafe fn unmap_page(virtual_address: u64) -> Result<PageMapping, PagingError> {
+    let _vmm = VMM_LOCK.lock();
+    // SAFETY: The lock serializes all page-table and PMM operations in this VMM path.
+    unsafe { unmap_page_locked(virtual_address) }
+}
+
+unsafe fn unmap_page_locked(virtual_address: u64) -> Result<PageMapping, PagingError> {
     if !is_canonical(virtual_address) {
         return Err(PagingError::NonCanonicalAddress);
     }
@@ -1308,9 +1519,19 @@ pub(crate) unsafe fn unmap_page(virtual_address: u64) -> Result<PageMapping, Pag
 /// Changes permissions on one 4 KiB mapping, splitting a huge mapping if needed.
 ///
 /// # Safety
-/// The caller must serialize page-table access, keep interrupts disabled, and
-/// ensure no other CPU can access this address space concurrently.
+/// The VMM lock serializes page-table metadata and masks local maskable
+/// interrupts. The caller must ensure other CPUs do not depend on stale
+/// permissions because TLB invalidation is local.
 unsafe fn protect_page(virtual_address: u64, flags: PageFlags) -> Result<PageMapping, PagingError> {
+    let _vmm = VMM_LOCK.lock();
+    // SAFETY: The lock serializes page-table and PMM operations in this VMM path.
+    unsafe { protect_page_locked(virtual_address, flags) }
+}
+
+unsafe fn protect_page_locked(
+    virtual_address: u64,
+    flags: PageFlags,
+) -> Result<PageMapping, PagingError> {
     if !is_canonical(virtual_address) {
         return Err(PagingError::NonCanonicalAddress);
     }
@@ -1418,7 +1639,7 @@ fn verify_map_unmap(nx_enabled: bool) -> Result<(), PagingError> {
 }
 
 fn verify_mapping_collision(nx_enabled: bool) -> Result<(), PagingError> {
-    let before = unsafe { &*core::ptr::addr_of!(super::FRAME_ALLOCATOR) }.available_pages();
+    let before = unsafe { super::available_pages() };
     // SAFETY: Initialization is single-core and interrupts remain disabled.
     let frame = unsafe { super::allocate_frame() }.ok_or(PagingError::OutOfMemory)?;
     // SAFETY: Initialization is single-core and interrupts remain disabled.
@@ -1472,7 +1693,7 @@ fn verify_mapping_collision(nx_enabled: bool) -> Result<(), PagingError> {
         unsafe { super::free_frame(collision_frame) }.map_err(|_| PagingError::AllocatorFailure)?;
     }
 
-    let after = unsafe { &*core::ptr::addr_of!(super::FRAME_ALLOCATOR) }.available_pages();
+    let after = unsafe { super::available_pages() };
     if collision != Err(PagingError::AlreadyMapped)
         || observed != value
         || mapping.physical_address != frame
@@ -1486,7 +1707,7 @@ fn verify_mapping_collision(nx_enabled: bool) -> Result<(), PagingError> {
 
 fn verify_guard_page() -> Result<(), PagingError> {
     let address = VMM_TEST_ADDRESS + 3 * PAGE_SIZE;
-    let before = unsafe { &*core::ptr::addr_of!(super::FRAME_ALLOCATOR) }.available_pages();
+    let before = unsafe { super::available_pages() };
     // SAFETY: Initialization is single-core and interrupts remain disabled.
     let mapped_frame = unsafe { super::allocate_frame() }.ok_or(PagingError::OutOfMemory)?;
     let mut flags = PageFlags::WRITABLE;
@@ -1509,8 +1730,7 @@ fn verify_guard_page() -> Result<(), PagingError> {
     // SAFETY: The temporary test mapping has been detached.
     unsafe { super::free_frame(mapping.physical_address) }
         .map_err(|_| PagingError::AllocatorFailure)?;
-    let after_mapped_probe =
-        unsafe { &*core::ptr::addr_of!(super::FRAME_ALLOCATOR) }.available_pages();
+    let after_mapped_probe = unsafe { super::available_pages() };
     if mapped_reservation != Err(PagingError::GuardPageMapped)
         || mapping.physical_address != mapped_frame
         || before != after_mapped_probe
@@ -1521,7 +1741,7 @@ fn verify_guard_page() -> Result<(), PagingError> {
     // SAFETY: Initialization is single-core with interrupts disabled.
     unsafe { reserve_guard_page(address) }?;
 
-    let before = unsafe { &*core::ptr::addr_of!(super::FRAME_ALLOCATOR) }.available_pages();
+    let before = unsafe { super::available_pages() };
     // SAFETY: Initialization is single-core and interrupts remain disabled.
     let frame = match unsafe { super::allocate_frame() } {
         Some(frame) => frame,
@@ -1531,10 +1751,10 @@ fn verify_guard_page() -> Result<(), PagingError> {
             return Err(PagingError::OutOfMemory);
         }
     };
-    let after_allocate = unsafe { &*core::ptr::addr_of!(super::FRAME_ALLOCATOR) }.available_pages();
+    let after_allocate = unsafe { super::available_pages() };
 
     let map_result = unsafe { map_page(address, frame, flags) };
-    let after_map = unsafe { &*core::ptr::addr_of!(super::FRAME_ALLOCATOR) }.available_pages();
+    let after_map = unsafe { super::available_pages() };
     let fault_verified = crate::arch::verify_not_present_write_fault(address);
 
     let mapping = if map_result.is_ok() {
@@ -1557,7 +1777,7 @@ fn verify_guard_page() -> Result<(), PagingError> {
     }
     // SAFETY: The temporary mapping, if any, has been removed.
     unsafe { release_guard_page(address) }?;
-    let after_cleanup = unsafe { &*core::ptr::addr_of!(super::FRAME_ALLOCATOR) }.available_pages();
+    let after_cleanup = unsafe { super::available_pages() };
 
     if map_result != Err(PagingError::GuardPageReserved)
         || after_map != after_allocate

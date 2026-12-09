@@ -6,13 +6,15 @@
 - Interrupts stay disabled at handoff until interrupt routing and all enabled
   handlers are initialized; only then does the idle loop enable IRQ delivery.
 - The kernel installs interrupt gates (`0x8e`) for vectors 0-31.
-- Legacy PIC vectors 32-47 and xAPIC vectors 64-69 and 255 are installed.
+- Legacy PIC vectors 32-47 and xAPIC vectors 64-71 and 255 are installed.
 - With xAPIC support and a valid ACPI MADT, IRQ0 (PIT), IRQ1 (PS/2), IRQ4
   (COM1), IRQ8 (RTC), and IRQ12 (PS/2 mouse) are routed through the IOAPIC to
   the bootstrap processor. All other IOAPIC inputs and both 8259 PICs remain
   masked; IMCR routes external interrupts to APIC. PIT channel 0 runs at
   approximately 100 Hz.
 - ACPI RSDP, root table, and MADT checksums and entry bounds are validated.
+  Enabled/online-capable xAPIC processor entries must have unique UIDs and APIC
+  IDs; reserved flags are rejected and the running BSP must be listed enabled.
   ISA interrupt-source overrides determine GSI, polarity, and trigger mode.
   Unsupported or invalid APIC configurations are reported and fall back to the
   remapped PIC/PIT path; x2APIC is not yet supported.
@@ -28,7 +30,46 @@
   APIC NMI entries; unconfigured inputs remain masked.
 - The local APIC timer is calibrated against 100 PIT intervals, then runs
   periodically at approximately 100 Hz. PIT IRQ0 remains active as its
-  calibration reference and a fallback clock source.
+  calibration reference and a fallback clock source. Every PIT IRQ0 increments
+  the same saturating monotonic counter in APIC and PIC mode. The `uptime`
+  built-in converts this count to milliseconds using the programmed PIT divisor
+  and nominal 1,193,182 Hz input clock; its resolution is approximately 10 ms,
+  not high-resolution or wall-clock time. QEMU verifies the counter and
+  increasing uptime samples in both routing modes. `monotonic_snapshot()`
+  samples the tick counter once and derives milliseconds from that same sample,
+  keeping the displayed tick/time pair coherent.
+- xAPIC vector 70 is reserved for a fixed-delivery self-IPI boot probe. Vector
+  71 handles fixed-delivery cross-CPU IPIs; both handlers count deliveries and
+  acknowledge them with local-APIC EOI. ICR busy polling is bounded.
+- The bootstrap processor has a 64-byte-aligned CPU-local record selected
+  through `IA32_GS_BASE`, with logical ID 0 and its APIC ID when local APIC
+  routing is active. The GS accessor validates the pointer against a fixed
+  256-entry array and verifies the self-pointer and online state. Boot also
+  tests rejection of unaligned and out-of-range pointers. In the four- and
+  eight-vCPU profiles, APs install their own GS records before becoming online.
+
+## AP Startup and Cross-CPU IPI - 2026-12-09
+- APs are started sequentially with xAPIC INIT assert/deassert and SIPI. A
+  copied trampoline resides in one executable identity-mapped physical page
+  below 1 MiB; it switches to long mode with a copied active PML4 below 4 GiB.
+  Startup occurs after the BSP has removed its broad identity map.
+- Each AP receives six guarded stack slots, a private GDT/TSS, the shared IDT,
+  its local APIC configuration, and a CPU-local GS record. It is marked online
+  only after identity and initialization checks succeed, then remains parked
+  with interrupts enabled and `hlt`.
+- QEMU `-smp 4` and `-smp 8` verify all three and seven APs online,
+  respectively, AP-to-BSP acknowledgements, and one unicast BSP-to-AP vector-71
+  delivery per AP. The low trampoline frame is reserved before allocating AP
+  stacks, which is required to preserve SIPI memory at the maximum topology.
+  Single-vCPU and PIC/no-NX profiles verify explicit AP-startup skips. This does
+  not enable scheduling, shared-work execution, or general SMP guarantees; the
+  platform limit is eight CPUs and x2APIC is unsupported.
+- `InterruptSpinLock<T>` disables local maskable interrupts before acquiring
+  its atomic lock and restores the saved IF state when its RAII guard drops.
+  The guard is non-`Send` so it cannot be dropped on a different CPU. The lock
+  is non-reentrant; NMI and machine-check handlers must not acquire it because
+  `cli` does not mask those events. It is currently a primitive/self-test, not
+  yet the synchronization contract for PMM, console, or interrupt-owned state.
 - COM1 receive IRQ4 is enabled only after routing is established. Its handler
   drains UART status/data before EOI and places received bytes into a bounded
   SPSC ring; the idle loop reports bytes and any ring/line errors.
@@ -133,6 +174,11 @@ Verified under OVMF using temporary fault triggers, removed after testing:
   legacy PIC vector 40. The RTC status register was acknowledged before EOI;
   both runs also completed the local/PIC timer checks without an exception or
   unhandled interrupt.
+- Boot-time lock verification completed 32 acquisitions with IF initially
+  clear and 32 with IF initially set in both APIC/NX and PIC/no-NX profiles.
+  Each guard observed IF clear; drop restored the prior state, and the protected
+  counter reached 64. This is a single-core behavioral check, not an SMP
+  contention or NMI/MCE safety test.
 - QEMU monitor mouse movement and button events produced complete three-byte
   PS/2 packets through IRQ12 in both APIC/IOAPIC and legacy PIC boots. Injected
   keyboard make/break scancodes (`0x1e`/`0x9e`) still arrived in both modes.
@@ -146,6 +192,39 @@ Verified under OVMF using temporary fault triggers, removed after testing:
   physical NMI or machine-check sources.
 - With `-cpu qemu64,-apic`, initialization explicitly selected the legacy PIC
   fallback; timer IRQ0 and the same PS/2 make/break events continued to work.
+
+## xAPIC Self-IPI Probe - 2026-12-09
+- After entering the idle loop with interrupts disabled, the APIC profile sends
+  one fixed-delivery IPI to the current processor using ICR self shorthand and
+  vector 70. ICR busy polling is bounded; the handler counts the delivery and
+  sends local-APIC EOI. The probe reports success only for exactly one delivery
+  and reports queue/delivery timeout failures explicitly.
+- Two consecutive `make qemu-test` runs verified exactly one delivery on
+  APIC/NX. The PIC/no-NX profile reported the probe skipped because local APIC
+  routing is unavailable in both runs.
+- This is a same-processor delivery test only. It does not initialize an
+  application processor, route an IPI to another CPU, or verify SMP state and
+  synchronization.
+
+## Bootstrap CPU-local GS Test - 2026-12-09
+- Boot initializes the BSP's 64-byte-aligned slot as logical CPU 0, records
+  the APIC ID when available, marks it online, and installs it as `GS_BASE`.
+- Readback through `GS:0` verifies identity and online state. Boot also supplies
+  an unaligned and a one-past-end self-pointer to the accessor, confirms both
+  are rejected without dereferencing them, and restores the valid pointer.
+- Two consecutive `make qemu-test` runs passed on APIC/NX and PIC/no-NX. This
+  exercises only the BSP slot; all secondary slots remain offline.
+
+## MADT Processor Inventory Test - 2026-12-09
+- The APIC/NX QEMU profile validates one enabled processor; a separate
+  `-smp 4` profile validates four enabled MADT processor entries and confirms
+  the BSP APIC ID is among them. Duplicate UIDs/APIC IDs and reserved processor
+  flags fail APIC initialization rather than producing ambiguous CPU identity.
+  A boot-time validator probe exercises duplicate UID/APIC ID rejection and
+  enabled/online-capable/reserved flag handling.
+- The initial inventory-only four-vCPU test completed normal device checks but
+  did not start secondary CPUs. Later AP startup coverage is documented above.
+- The PIC/no-NX fallback remains covered and does not require MADT APIC entries.
 
 ## PS/2 Keyboard Decode
 - The 8042 translation bit is explicitly enabled and read back, making the
@@ -180,14 +259,16 @@ Verified under OVMF using temporary fault triggers, removed after testing:
 - Extend the built-in command set; general command arguments, process
   management, and user-space program execution are not implemented.
 - Validate MADT LINT NMI routing and NMI/MCE delivery on physical hardware.
-- Add handlers for additional devices; x2APIC and SMP are not implemented.
+- Add handlers for additional devices; x2APIC and general SMP execution are
+  not implemented. AP startup is currently a QEMU-verified bring-up probe.
 - Keep all exceptions fatal except the narrowly matched boot-time page-fault
   probes; a general exception recovery policy is not implemented.
 
 Continuation gate: xAPIC/IOAPIC IRQ0/IRQ1/IRQ4/IRQ8/IRQ12 routing, the
-PIT-calibrated LAPIC timer, MADT NMI input configuration, and tested PIC
-fallback are implemented. Next validate on physical hardware and add more
-device handlers/SMP support while preserving this baseline. Keep unhandled
-inputs masked and all non-probe exceptions fatal. Do not repeat the
+PIT-calibrated LAPIC timer, MADT NMI input configuration, tested PIC fallback,
+and basic xAPIC AP startup/IPI delivery are implemented. Next validate on
+physical hardware and add device handlers while preserving this baseline.
+General SMP execution still requires concurrency validation of shared
+subsystems. Keep unhandled inputs masked and all non-probe exceptions fatal. Do not repeat the
 fixed-address ELF, GDT/TSS loading, or verified exception-frame investigations
 unless a regression is observed.

@@ -21,6 +21,7 @@ pub const EFI_MEMORY_TYPE_ACPI_RECLAIM: u32 = 9;
 pub const EFI_MEMORY_TYPE_ACPI_NVS: u32 = 10;
 pub const EFI_MEMORY_TYPE_MMIO: u32 = 11;
 pub const EFI_MEMORY_TYPE_MMIO_PORT_SPACE: u32 = 12;
+pub const EFI_MEMORY_TYPE_PAL_CODE: u32 = 13;
 pub const EFI_MEMORY_TYPE_PERSISTENT: u32 = 14;
 pub const EFI_MEMORY_TYPE_UNACCEPTED: u32 = 15;
 // These descriptor bits advertise cacheability capabilities, not the active
@@ -552,6 +553,7 @@ mod tests {
             EFI_MEMORY_TYPE_RESERVED,
             EFI_MEMORY_TYPE_ACPI_RECLAIM,
             EFI_MEMORY_TYPE_ACPI_NVS,
+            EFI_MEMORY_TYPE_PAL_CODE,
             EFI_MEMORY_TYPE_RUNTIME_SERVICES_CODE,
             EFI_MEMORY_TYPE_RUNTIME_SERVICES_DATA,
             EFI_MEMORY_TYPE_PERSISTENT,
@@ -585,6 +587,12 @@ mod tests {
                 EFI_MEMORY_ATTRIBUTE_WB,
             ));
         }
+    }
+
+    #[test]
+    fn identifies_pal_code_memory_type() {
+        assert_eq!(EFI_MEMORY_TYPE_PAL_CODE, 13);
+        assert!(!is_mmio_memory_type(EFI_MEMORY_TYPE_PAL_CODE));
     }
 
     #[test]

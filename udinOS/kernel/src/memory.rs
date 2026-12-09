@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Udin OS Contributors
 
+use crate::sync::{InterruptSpinLock, PMM_LOCK_RANK};
 use udin_memory::{FrameAllocator, InitError};
 use udin_ubp::MemoryMapEntry;
 
+pub(crate) mod heap;
 pub(crate) mod paging;
 pub(crate) mod stack;
 
-static mut FRAME_ALLOCATOR: FrameAllocator = FrameAllocator::empty();
+static FRAME_ALLOCATOR: InterruptSpinLock<FrameAllocator> =
+    InterruptSpinLock::new_ranked(FrameAllocator::empty(), PMM_LOCK_RANK);
 
 #[derive(Clone, Copy)]
 pub struct MemoryStatus {
@@ -31,10 +34,8 @@ pub fn initialize(
     framebuffer: udin_ubp::FramebufferInfo,
 ) -> Result<MemoryStatus, MemoryInitError> {
     {
-        // SAFETY: Initialization runs once during single-core boot with interrupts
-        // disabled, before any code can access the allocator.
-        let allocator = unsafe { &mut *core::ptr::addr_of_mut!(FRAME_ALLOCATOR) };
-        allocator
+        FRAME_ALLOCATOR
+            .lock()
             .initialize_after_exit_boot_services(entries)
             .map_err(|error| match error {
                 InitError::NoUsableMemory => MemoryInitError::NoUsableMemory,
@@ -51,8 +52,7 @@ pub fn initialize(
     let framebuffer_mapped =
         paging::initialize_framebuffer(framebuffer).map_err(|_| MemoryInitError::Framebuffer)?;
     let (available_pages, reclaimed_boot_services_pages, pmm_candidate_pages_without_wb) = {
-        // SAFETY: Initialization remains single-core with interrupts disabled.
-        let allocator = unsafe { &*core::ptr::addr_of!(FRAME_ALLOCATOR) };
+        let allocator = FRAME_ALLOCATOR.lock();
         (
             allocator.available_pages(),
             allocator.accounting().reclaimed_boot_services_pages,
@@ -71,39 +71,50 @@ pub fn initialize(
 /// Allocates one physical frame from the boot-initialized allocator.
 ///
 /// # Safety
-/// The caller must serialize all allocator access, keep interrupts disabled,
-/// and ensure no other CPU can access the allocator concurrently.
+/// The caller must use only after PMM initialization and keep the returned
+/// frame alive until it has been fully initialized and mapped.
 pub unsafe fn allocate_frame() -> Option<u64> {
-    // SAFETY: The caller guarantees exclusive access to the initialized allocator.
-    unsafe { &mut *core::ptr::addr_of_mut!(FRAME_ALLOCATOR) }.allocate_frame()
+    FRAME_ALLOCATOR.lock().allocate_frame()
+}
+
+/// Allocates one physical frame below an exclusive address limit.
+///
+/// # Safety
+/// The caller must use only after PMM initialization and keep the returned
+/// frame alive until it has been fully initialized and mapped.
+pub unsafe fn allocate_frame_below(exclusive_limit: u64) -> Option<u64> {
+    FRAME_ALLOCATOR.lock().allocate_frame_below(exclusive_limit)
 }
 
 /// Returns an allocated physical frame to the allocator.
 ///
 /// # Safety
-/// The caller must serialize all allocator access, keep interrupts disabled,
-/// ensure no other CPU can access the allocator, and pass a frame allocated
-/// from this allocator that is no longer in use.
+/// The caller must pass a frame allocated from this allocator that is no
+/// longer in use. The PMM lock serializes allocator metadata access.
 pub unsafe fn free_frame(frame: u64) -> Result<(), udin_memory::FreeError> {
-    // SAFETY: The caller guarantees exclusive access to the initialized allocator.
-    unsafe { &mut *core::ptr::addr_of_mut!(FRAME_ALLOCATOR) }.free_frame(frame)
+    FRAME_ALLOCATOR.lock().free_frame(frame)
+}
+
+/// Checks whether a frame is currently allocated from the PMM.
+///
+/// # Safety
+/// The PMM lock serializes allocator metadata access.
+pub(crate) unsafe fn is_frame_allocated(frame: u64) -> bool {
+    FRAME_ALLOCATOR.lock().is_frame_allocated(frame)
 }
 
 /// Returns the number of frames currently available to the PMM.
 ///
 /// # Safety
-/// The caller must serialize allocator access, keep interrupts disabled, and
-/// ensure no other CPU can access the allocator concurrently.
+/// PMM metadata access is serialized by the allocator's lock.
 pub unsafe fn available_pages() -> u64 {
-    // SAFETY: The caller guarantees exclusive access to the initialized allocator.
-    unsafe { &*core::ptr::addr_of!(FRAME_ALLOCATOR) }.available_pages()
+    FRAME_ALLOCATOR.lock().available_pages()
 }
 
 /// Checks whether a physical range contains frames managed by the PMM.
 ///
 /// # Safety
-/// The caller must serialize allocator access and keep interrupts disabled.
+/// PMM metadata access is serialized by the allocator's lock.
 pub(crate) unsafe fn overlaps_managed_range(start: u64, end: u64) -> bool {
-    // SAFETY: The caller guarantees serialized access to the initialized allocator.
-    unsafe { &*core::ptr::addr_of!(FRAME_ALLOCATOR) }.overlaps_managed_range(start, end)
+    FRAME_ALLOCATOR.lock().overlaps_managed_range(start, end)
 }

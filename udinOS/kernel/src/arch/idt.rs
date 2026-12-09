@@ -61,7 +61,6 @@ const _: () = assert!(core::mem::size_of::<IdtEntry>() == 16);
 const _: () = assert!(core::mem::size_of::<IdtPointer>() == 10);
 
 static mut IDT: [IdtEntry; 256] = [const { IdtEntry::absent() }; 256];
-static TIMER_TICKS: AtomicU64 = AtomicU64::new(0);
 static EXPECTED_PAGE_FAULT_ACTIVE: AtomicBool = AtomicBool::new(false);
 static EXPECTED_PAGE_FAULT_ADDRESS: AtomicU64 = AtomicU64::new(0);
 static EXPECTED_PAGE_FAULT_RIP: AtomicU64 = AtomicU64::new(0);
@@ -262,6 +261,8 @@ irq_stub 66
 irq_stub 67
 irq_stub 68
 irq_stub 69
+irq_stub 70
+irq_stub 71
 irq_stub 255
 
 "#
@@ -330,6 +331,8 @@ declare_exception!(irq_66);
 declare_exception!(irq_67);
 declare_exception!(irq_68);
 declare_exception!(irq_69);
+declare_exception!(irq_70);
+declare_exception!(irq_71);
 declare_exception!(irq_255);
 
 unsafe extern "C" {
@@ -547,13 +550,22 @@ pub fn init() {
         (*idt)[67] = IdtEntry::interrupt(irq_67 as *const () as u64, 0);
         (*idt)[68] = IdtEntry::interrupt(irq_68 as *const () as u64, 0);
         (*idt)[69] = IdtEntry::interrupt(irq_69 as *const () as u64, 0);
+        (*idt)[usize::from(super::apic::SELF_IPI_VECTOR)] =
+            IdtEntry::interrupt(irq_70 as *const () as u64, 0);
+        (*idt)[usize::from(super::apic::CROSS_CPU_IPI_VECTOR)] =
+            IdtEntry::interrupt(irq_71 as *const () as u64, 0);
         (*idt)[255] = IdtEntry::interrupt(irq_255 as *const () as u64, 0);
-        let pointer = IdtPointer {
-            limit: (core::mem::size_of::<[IdtEntry; 256]>() - 1) as u16,
-            base: idt as u64,
-        };
-        core::arch::asm!("lidt [rax]", in("rax") &pointer, options(nostack));
     }
+    load();
+}
+
+pub(super) fn load() {
+    let pointer = IdtPointer {
+        limit: (core::mem::size_of::<[IdtEntry; 256]>() - 1) as u16,
+        base: core::ptr::addr_of!(IDT) as u64,
+    };
+    // SAFETY: BSP initialized the shared IDT before any AP is released.
+    unsafe { core::arch::asm!("lidt [rax]", in("rax") &pointer, options(nostack)) };
 }
 
 #[no_mangle]
@@ -593,7 +605,7 @@ extern "C" fn irq_dispatch(vector: u64) {
                 return;
             }
             if irq == 0 {
-                if TIMER_TICKS.fetch_add(1, Ordering::Relaxed) == 0 {
+                if crate::time::on_pit_tick() == 1 {
                     crate::serial::write_raw("PIC timer IRQ0 delivered\n");
                 }
                 return;
@@ -606,7 +618,7 @@ extern "C" fn irq_dispatch(vector: u64) {
             crate::halt();
         }
         64 => {
-            if TIMER_TICKS.fetch_add(1, Ordering::Relaxed) == 0 {
+            if crate::time::on_pit_tick() == 1 {
                 crate::serial::write_raw("IOAPIC timer IRQ0 delivered\n");
             }
             super::apic::pit_tick();
@@ -630,6 +642,14 @@ extern "C" fn irq_dispatch(vector: u64) {
         }
         69 => {
             super::mouse::handle_irq();
+            super::apic::eoi();
+        }
+        70 => {
+            super::apic::self_ipi_interrupt();
+            super::apic::eoi();
+        }
+        71 => {
+            super::smp::handle_cross_cpu_ipi();
             super::apic::eoi();
         }
         255 => {}

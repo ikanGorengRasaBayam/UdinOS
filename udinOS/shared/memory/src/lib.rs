@@ -11,6 +11,9 @@ use udin_ubp::{
     EFI_MEMORY_TYPE_RUNTIME_SERVICES_DATA, PAGE_SIZE,
 };
 
+pub mod heap;
+pub mod stack;
+
 pub const MAX_MEMORY_REGIONS: usize = 256;
 pub const MAX_FREE_RANGES: usize = 1024;
 pub const MAX_GUARD_PAGES: usize = 64;
@@ -24,6 +27,12 @@ pub enum InitError {
     TooManyRegions,
     OverlappingRegions,
     CapacityOverflow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReclaimableRamCachePolicy {
+    WriteBack,
+    Uncached,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -424,6 +433,40 @@ impl FrameAllocator {
         None
     }
 
+    pub fn allocate_frame_below(&mut self, exclusive_limit: u64) -> Option<u64> {
+        if self.available_pages == 0 || exclusive_limit < PAGE_SIZE {
+            return None;
+        }
+
+        for index in 0..self.free_range_count {
+            let range = &mut self.free_ranges[index];
+            if range.start >= exclusive_limit {
+                break;
+            }
+            let frame = range.start;
+            range.start += PAGE_SIZE;
+            if range.start == range.end {
+                self.remove_free_range(index);
+            }
+            self.available_pages -= 1;
+            return Some(frame);
+        }
+
+        for region in &mut self.regions[..self.region_count] {
+            if region.next >= exclusive_limit {
+                break;
+            }
+            if region.next < region.end {
+                let frame = region.next;
+                region.next += PAGE_SIZE;
+                self.available_pages -= 1;
+                return Some(frame);
+            }
+        }
+
+        None
+    }
+
     pub fn free_frame(&mut self, frame: u64) -> Result<(), FreeError> {
         if frame % PAGE_SIZE != 0 {
             return Err(FreeError::UnalignedAddress);
@@ -486,6 +529,20 @@ impl FrameAllocator {
             .checked_add(1)
             .ok_or(FreeError::FreeRangeCapacity)?;
         Ok(())
+    }
+
+    /// Reports whether a page-aligned frame is currently owned by the allocator.
+    pub fn is_frame_allocated(&self, frame: u64) -> bool {
+        if frame % PAGE_SIZE != 0 {
+            return false;
+        }
+
+        self.regions[..self.region_count]
+            .iter()
+            .any(|region| frame >= region.start && frame < region.next)
+            && !self.free_ranges[..self.free_range_count]
+                .iter()
+                .any(|range| frame >= range.start && frame < range.end)
     }
 
     fn insert_region(&mut self, start: u64, end: u64) -> Result<(), InitError> {
@@ -563,6 +620,39 @@ pub fn is_pmm_candidate(entry: &MemoryMapEntry, reclaim_boot_services: bool) -> 
             ))
 }
 
+/// Selects the cache policy for a conventional or reclaimable Boot Services
+/// descriptor after ExitBootServices.
+///
+/// `entries` must be a validated, non-overlapping UEFI memory map.
+pub fn reclaimable_ram_cache_policy(
+    entries: &[MemoryMapEntry],
+    entry: &MemoryMapEntry,
+) -> Result<Option<ReclaimableRamCachePolicy>, InitError> {
+    if !entry.is_valid() {
+        return Err(InitError::InvalidEntry);
+    }
+    if !is_pmm_candidate(entry, true) {
+        return Ok(None);
+    }
+
+    let length = entry
+        .page_count
+        .checked_mul(PAGE_SIZE)
+        .ok_or(InitError::InvalidEntry)?;
+    let write_back_supported = udin_ubp::memory_range_has_cache_capability(
+        entries,
+        entry.typ,
+        entry.physical_start,
+        length,
+        EFI_MEMORY_ATTRIBUTE_WB,
+    );
+    Ok(Some(if write_back_supported {
+        ReclaimableRamCachePolicy::WriteBack
+    } else {
+        ReclaimableRamCachePolicy::Uncached
+    }))
+}
+
 fn is_allocatable(entry: &MemoryMapEntry, reclaim_boot_services: bool) -> bool {
     is_pmm_candidate(entry, reclaim_boot_services)
         && entry.attributes & EFI_MEMORY_ATTRIBUTE_WB != 0
@@ -621,6 +711,23 @@ mod tests {
     }
 
     #[test]
+    fn allocates_frames_below_an_exclusive_physical_limit() {
+        let entries = [entry(7, 0x1000, 4), entry(7, 0x20_0000, 2)];
+        let mut allocator = FrameAllocator::empty();
+        allocator.initialize(&entries).unwrap();
+
+        assert_eq!(allocator.allocate_frame_below(0x4000), Some(0x1000));
+        assert_eq!(allocator.allocate_frame_below(0x4000), Some(0x2000));
+        assert_eq!(allocator.allocate_frame_below(0x4000), Some(0x3000));
+        assert_eq!(allocator.allocate_frame_below(0x4000), None);
+        assert_eq!(allocator.allocate_frame(), Some(0x4000));
+
+        allocator.free_frame(0x2000).unwrap();
+        assert_eq!(allocator.allocate_frame_below(0x4000), Some(0x2000));
+        assert_eq!(allocator.allocate_frame_below(PAGE_SIZE), None);
+    }
+
+    #[test]
     fn ignores_non_conventional_regions_and_reserves_physical_page_zero() {
         let entries = [entry(7, 0, 4), entry(2, 0x10_0000, 8)];
         let mut allocator = FrameAllocator::empty();
@@ -661,6 +768,24 @@ mod tests {
             allocator.free_frame(frame + 1),
             Err(FreeError::UnalignedAddress)
         );
+    }
+
+    #[test]
+    fn reports_allocated_frames_but_not_free_or_unmanaged_frames() {
+        let entries = [entry(7, 0x40_0000, 3)];
+        let mut allocator = FrameAllocator::empty();
+        allocator.initialize(&entries).unwrap();
+
+        assert!(!allocator.is_frame_allocated(0x40_0000));
+        let frame = allocator.allocate_frame().unwrap();
+        assert!(allocator.is_frame_allocated(frame));
+        assert!(!allocator.is_frame_allocated(frame + 1));
+        assert!(!allocator.is_frame_allocated(0x80_0000));
+
+        allocator.free_frame(frame).unwrap();
+        assert!(!allocator.is_frame_allocated(frame));
+        assert_eq!(allocator.allocate_frame(), Some(frame));
+        assert!(allocator.is_frame_allocated(frame));
     }
 
     #[test]
@@ -804,6 +929,63 @@ mod tests {
     }
 
     #[test]
+    fn selects_uc_for_wb_incapable_ram_and_keeps_it_out_of_the_pmm() {
+        let entries = [
+            entry(EFI_MEMORY_TYPE_CONVENTIONAL, 0x20_0000, 1),
+            entry_with_attributes(EFI_MEMORY_TYPE_CONVENTIONAL, 0x30_0000, 2, 0),
+            entry_with_attributes(EFI_MEMORY_TYPE_BOOT_SERVICES_DATA, 0x40_0000, 3, 0),
+            entry_with_attributes(
+                EFI_MEMORY_TYPE_CONVENTIONAL,
+                0x50_0000,
+                4,
+                EFI_MEMORY_ATTRIBUTE_RUNTIME,
+            ),
+            entry(EFI_MEMORY_TYPE_ACPI_RECLAIM, 0x60_0000, 5),
+        ];
+
+        assert_eq!(
+            reclaimable_ram_cache_policy(&entries, &entries[0]),
+            Ok(Some(ReclaimableRamCachePolicy::WriteBack))
+        );
+        assert_eq!(
+            reclaimable_ram_cache_policy(&entries, &entries[1]),
+            Ok(Some(ReclaimableRamCachePolicy::Uncached))
+        );
+        assert_eq!(
+            reclaimable_ram_cache_policy(&entries, &entries[2]),
+            Ok(Some(ReclaimableRamCachePolicy::Uncached))
+        );
+        assert_eq!(
+            reclaimable_ram_cache_policy(&entries, &entries[3]),
+            Ok(None)
+        );
+        assert_eq!(
+            reclaimable_ram_cache_policy(&entries, &entries[4]),
+            Ok(None)
+        );
+
+        let mut allocator = FrameAllocator::empty();
+        allocator
+            .initialize_after_exit_boot_services(&entries)
+            .unwrap();
+        assert_eq!(allocator.available_pages(), 1);
+        assert_eq!(allocator.allocate_frame(), Some(0x20_0000));
+        assert_eq!(allocator.allocate_frame(), None);
+        assert_eq!(allocator.accounting().pmm_candidate_pages_without_wb, 5);
+    }
+
+    #[test]
+    fn rejects_invalid_ram_cache_policy_descriptor() {
+        let entries = [entry(EFI_MEMORY_TYPE_CONVENTIONAL, 0x20_0000, 1)];
+        let invalid = entry(EFI_MEMORY_TYPE_CONVENTIONAL, 0x30_0000, 0);
+
+        assert_eq!(
+            reclaimable_ram_cache_policy(&entries, &invalid),
+            Err(InitError::InvalidEntry)
+        );
+    }
+
+    #[test]
     fn refuses_initialization_without_write_back_capable_ram() {
         let entries = [entry_with_attributes(7, 0x20_0000, 2, 0)];
         let mut allocator = FrameAllocator::empty();
@@ -832,6 +1014,23 @@ mod tests {
         assert_eq!(allocator.allocate_frame(), Some(0x20_1000));
         assert_eq!(allocator.allocate_frame(), None);
         assert_eq!(allocator.accounting().other_reserved_pages, 3);
+    }
+
+    #[test]
+    fn never_allocates_firmware_pal_code() {
+        let entries = [
+            entry(EFI_MEMORY_TYPE_CONVENTIONAL, 0x20_0000, 1),
+            entry(udin_ubp::EFI_MEMORY_TYPE_PAL_CODE, 0x30_0000, 2),
+        ];
+        let mut allocator = FrameAllocator::empty();
+        allocator
+            .initialize_after_exit_boot_services(&entries)
+            .unwrap();
+
+        assert_eq!(allocator.available_pages(), 1);
+        assert_eq!(allocator.allocate_frame(), Some(0x20_0000));
+        assert_eq!(allocator.allocate_frame(), None);
+        assert_eq!(allocator.accounting().other_reserved_pages, 2);
     }
 
     #[test]

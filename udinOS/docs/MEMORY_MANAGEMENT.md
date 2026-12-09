@@ -57,8 +57,10 @@ otherwise-reclaimable-without-WB page counts.
 The runtime count includes descriptors carrying the UEFI runtime attribute or
 using an EFI Runtime Services Code/Data type; it may therefore overlap the
 type-specific totals.
-Metadata is statically bounded to 256 regions and 1,024 free extents. PMM
-access is single-core and must be serialized with interrupts disabled.
+metadata is statically bounded to 256 regions and 1,024 free extents. PMM
+access is serialized by a PMM-ranked `InterruptSpinLock`; each acquisition
+masks local maskable interrupts and protects metadata across CPUs. PMM paths
+do not allocate from the kernel heap.
 Host tests verify that runtime-attributed Boot Services and conventional
 descriptors are not allocated, that non-WB candidates are excluded, and that
 both runtime attributes and runtime service types contribute to runtime
@@ -81,6 +83,34 @@ coalesced. Page-table frames are accessed through the identity map only before
 HHDM initialization and through the HHDM afterward. Translations are
 invalidated, and an ownership bit prevents cleanup from freeing boot-owned
 page tables.
+
+### Bounded Kernel Heap and `alloc`
+
+The kernel has a fixed 4 MiB heap at `0xffff900000000000`, backed by 1,024
+PMM frames mapped writable and NX when supported. A reserved, unmapped 4 KiB
+guard page follows the heap and QEMU verifies the expected non-present write
+fault. Heap mapping is initialized after AP stack/trampoline preparation so
+the early allocation cannot consume low-memory frames needed by SIPI startup.
+The heap is fully backed during boot; allocations do not request new PMM
+frames or VMM mappings.
+
+The shared `no_std` allocator uses slab pages for object classes 16, 32, 64,
+128, 256, 512, 1,024, and 2,048 bytes. Larger or more highly aligned layouts
+use a first-fit contiguous page run. It is a bounded slab/page-run allocator,
+not a buddy allocator. Allocation metadata is statically bounded to the heap's
+1,024 pages. Alignment, reuse, fragmented runs, capacity exhaustion, layout
+mismatch, and double-free detection have host tests.
+
+`GlobalAlloc` serializes access with a heap-ranked IRQ-save spin lock. A raw allocation
+that cannot fit returns null; infallible `Box`/`Vec`-style allocation failure
+uses an explicit `alloc_error_handler` diagnostic and halts instead of
+silently continuing. Invalid `dealloc` is fatal and reports the detected heap
+error. `Box`, `Vec`, `Arc`, and `BTreeMap` are exercised in the QEMU boot
+self-test. The same allocator is exercised concurrently by APs in the QEMU
+four- and eight-CPU profiles using repeated `Box`/`Vec` allocations. The heap
+is fixed-size and does not provide per-task arenas, virtual growth, guard pages
+per allocation, or recovery from allocator metadata corruption. Heap operations
+do not enter VMM or PMM while holding the heap lock.
 
 ### Guard Pages and Kernel Execution Stack
 
@@ -109,15 +139,50 @@ allocation fails. If the post-install IST probe fails, the TSS is restored to
 static bootstrap storage before rollback. Cleanup failure is reported as a
 boot-fatal error.
 
-These are fixed boot-time stack slots, not a virtual-address or general task
-stack allocator. The original UEFI stack remains mapped, and the static TSS
-stack storage remains available as a fallback but is no longer the active TSS
-target after successful setup. UBP is consumed and ACPI is parsed before the
-stack switch. Page-table operations then use the HHDM, and APIC/IOAPIC
-registers are accessed through their UC HHDM aliases. From the guarded
-higher-half stack, the kernel clears PML4 entry 0 and flushes global and
-non-global translations. The inactive UEFI stack and static TSS fallback
-remain mapped through the HHDM.
+In addition to these fixed boot-time stacks, the kernel provides a bounded
+`KernelStack` allocator over a 64-slot virtual arena beginning at
+`0xffffa00000000000`. Slots use a 128-KiB stride, with the lowest 4-KiB page
+left unmapped and up to 16 writable/NX pages above it. Returned stack tops are
+16-byte aligned. A generation token detects stale handles and double release.
+Allocation rolls back already mapped pages, PMM frames, and the guard
+reservation when PMM allocation or page mapping fails; rollback failures are
+reported as errors rather than treated as success.
+
+Dynamic slots become permanently associated with the logical CPU that first
+uses them, including after release. A handle must stay on that CPU and the
+stack must remain inactive while being released. This ownership constraint
+allows local `invlpg` to safely cover slot reuse without a cross-CPU TLB
+shootdown. The original UEFI stack remains mapped, and static TSS stack storage
+remains available as a fallback but is no longer the active TSS target after
+successful setup. UBP is consumed and ACPI parsed before the stack switch.
+Page-table operations then use the HHDM, and APIC/IOAPIC registers are accessed
+through their UC HHDM aliases. From the guarded higher-half stack, the kernel
+clears PML4 entry 0 and flushes global and non-global translations. The
+inactive UEFI stack and static TSS fallback remain mapped through the HHDM.
+
+`KStack`, `Heap`, `VMM`, and `PMM` use `InterruptSpinLock` ranks in the
+one-way order `KStack -> Heap -> VMM -> PMM`. Rank state is tracked per logical
+CPU; an inversion or same-rank re-entry is fatal. The VMM serializes
+page-table/guard-registry metadata and may acquire PMM while it holds VMM.
+Page-table mutations still invalidate the local CPU only, so general mappings
+must not be concurrently accessed or removed from another CPU without a
+shootdown protocol. Kernel dynamic stack slots avoid this case through their
+permanent CPU ownership.
+
+The QEMU BSP probe checks a dynamic stack's non-present guard fault, writes and
+reads the bottom and top mapped boundaries, and verifies 16-byte alignment.
+Host tests exercise slot capacity/reuse, CPU ownership, double-free/stale
+handles, and rollback after simulated PMM exhaustion or VMM map failure. On
+QEMU `-smp 4` and `-smp 8`, every AP performs 32 concurrent heap and guarded
+stack allocate/access/release cycles before parking again.
+
+For this milestone, `make test` passed 121 host tests, `cargo fmt --all -- --
+check` passed, `make build` completed, and the full `make qemu-test` matrix
+passed: APIC/NX with 1, 4, and 8 vCPUs plus PIC/no-NX. Cargo reports a
+future-incompatibility notice from the toolchain's `core` build-std source
+because this kernel target disables SSE; no kernel or workspace crate compiler
+warnings were emitted. The notice is upstream/toolchain-generated and does not
+represent a verified clean future-compatibility state for `core`.
 
 The transition probe allocates a PMM frame, writes a marker through its HHDM
 alias, removes the identity map, verifies the PML4 entry is absent, confirms a
@@ -172,10 +237,19 @@ selector, verified at each range's first and last page through both identity
 and HHDM aliases. Otherwise-reclaimable descriptors without WB capability are
 excluded from PMM and mapped UC through both aliases. The serial log reports
 WB/UC descriptor-range counts and the number of PMM candidates excluded for
-lacking WB capability. QEMU/OVMF verified 92 WB ranges and 0 UC ranges on the
-APIC/NX map, and 86 WB ranges and 0 UC ranges on the PIC/no-NX map; both
-reported 0 candidate pages without WB. OVMF did not exercise the UC RAM
-fallback, so its page-table transition remains unverified at runtime.
+lacking WB capability. The shared policy selector is host-tested with
+synthetic Conventional and Boot Services descriptors: no-WB candidates select
+UC and are independently confirmed absent from the PMM, while runtime and
+ACPI descriptors are not classified as reclaimable RAM. A separate QEMU
+synthetic probe uses an exclusively allocated WB PMM frame to transition both
+identity and HHDM aliases WB→UC→WB, verify the frame contents through both
+aliases, and restore WB before freeing it. This validates the live cache
+transition and alias-update path without changing firmware-owned descriptors;
+it does not simulate a firmware map entry or establish that WB-incapable RAM is
+safe to use. QEMU/OVMF verified 92 WB ranges and 0 UC ranges on the APIC/NX
+map, and 86 WB ranges and 0 UC ranges on the PIC/no-NX map; both reported 0
+candidate pages without WB. The actual firmware-triggered UC RAM fallback
+remains untested because OVMF provides no such descriptor.
 
 UEFI `EfiReservedMemoryType` descriptors are also cache-typed: the in-HHDM
 portion keeps WB only when the complete descriptor advertises WB capability;
@@ -189,6 +263,15 @@ UEFI `EfiPersistentMemory` remains unavailable to PMM and is cache-typed WB
 only when its complete descriptor advertises WB capability; otherwise its
 in-HHDM range is set UC. It is not treated as ordinary volatile RAM, and this
 cache policy does not provide persistence flush or filesystem guarantees.
+UEFI `EfiPalCode` (type 13), defined as address space reserved for
+processor-specific firmware code by the
+[UEFI memory-type definitions](https://github.com/tianocore/edk2/blob/master/MdePkg/Include/Uefi/UefiMultiPhase.h),
+remains unavailable to PMM. Its in-HHDM range is mapped WB only when the
+complete descriptor advertises WB capability; otherwise it is mapped UC, with
+active aliases verified. This cache typing does not make PAL code executable
+or invoke it. The available OVMF maps contain no PAL-code descriptor, so its
+type-specific cache transition is host-tested for capability selection but
+not runtime-tested.
 UEFI `EfiUnusableMemoryType` and `EfiUnacceptedMemoryType` ranges are excluded
 from both the identity map and HHDM so they cannot be accessed through broad
 kernel mappings. Unaccepted memory is not accepted by this kernel; platform
@@ -209,9 +292,10 @@ only when the complete descriptor advertises the UEFI WB capability;
 otherwise the in-HHDM range is mapped UC as a conservative fallback. Both
 active aliases are updated and verified, with checked HHDM bounds and the PMM
 overlap guard. Runtime services are not invoked by this kernel; the policy
-only configures their reserved physical aliases. Other reserved types remain
-unchanged until their ownership and intended cache semantics are established;
-a UEFI memory type alone is not evidence for a cache policy. Alias checks
+only configures their reserved physical aliases. `EfiPalCode` is separately
+cache-typed from its UEFI capability attributes; other reserved types remain
+unchanged until their ownership and intended cache semantics are established.
+A UEFI memory type alone is not evidence for a cache policy. Alias checks
 verify the PTE/PAT selector; effective memory type after MTRR combination is
 not independently queried or verified.
 
@@ -287,10 +371,13 @@ unaligned/overflowing ranges, and invalid multi-bit queries. PCI decoder tests
 also verify WC eligibility requires a prefetchable BAR and complete MMIO
 capability coverage, plus UC retention when the framebuffer shares pages with
 a non-prefetchable BAR. PMM tests also reject runtime-attributed Conventional
-memory and account for runtime attributes separately from memory type.
-`make test` passed all 65 host tests;
-`cargo fmt --all -- --check`, `make build`, and `make image`
-also passed.
+memory and account for runtime attributes separately from memory type. A
+synthetic test now exercises the shared reclaimable-RAM policy selector and
+checks that its UC fallback candidates remain outside the PMM. The QEMU boot
+probe separately executes and verifies the live WB→UC→WB page-table transition
+on an exclusively allocated test frame; this is not firmware fallback
+validation. `make test` passed all 98 host tests and
+`cargo fmt --all -- --check` passed.
 
 QEMU/OVMF Q35 with 256 MiB was booted in the default APIC/NX configuration and
 with `-cpu qemu64,-apic,-nx`. Both verified one WB and one UC
@@ -344,31 +431,43 @@ rollback, and guard-page reservation/fault behavior.
   identity aliases. UC cache
   policy is applied to UEFI MMIO and MMIO port-space descriptors, APIC register
   pages, a supported GOP framebuffer, and assigned PCI memory BARs discovered
-  on segment 0. The
+  on segment 0. `EfiPalCode` remains reserved and gets WB only with complete
+  descriptor capability, otherwise UC. The
   framebuffer may use WC when UEFI advertises it for every covered MMIO page
   and PAT is available. Prefetchable PCI BARs use the same gate; other
   UEFI reserved/device ranges—apart from MMIO, MMIO port space, ACPI, runtime,
-  persistent, reserved, unusable, and unaccepted memory—remain unclassified.
+  persistent, PAL code, reserved, unusable, and unaccepted memory—remain
+  unclassified.
   PMM uses only WB-capable
   Conventional/reclaimable Boot Services ranges; the UC fallback for RAM
   without WB capability is not triggered by the tested OVMF maps.
-  There is no user address space, heap allocator, or general task-stack/virtual
-  region allocator. Only the fixed bootstrap and TSS stack slots use guards.
+  There is no user address space or general virtual-region allocator. The
+  bounded kernel stack allocator uses CPU-affine slots; stack migration is not
+  supported without TLB shootdown. The fixed kernel heap has one end guard.
 - Huge-page splitting is one-way; no coalescing is implemented.
-- PMM and VMM access require single-core serialized access and are not safe for
-  concurrent callers or SMP.
+- PMM, heap, stack-slot, and VMM metadata operations are serialized with ranked
+  locks and have passed the described QEMU AP allocator stress. This does not
+  establish general SMP-safe address-space changes: VMM TLB invalidation is
+  local, stack handles cannot migrate, and interrupt-handler/scheduler work on
+  APs has not been enabled.
 - ACPI reclaim memory and UEFI runtime memory are deliberately not reclaimed.
 
 ## Next Gate
 
 Extend the tested cache policy to remaining reserved/device ranges and
-exercise the UC fallback for WB-incapable RAM on firmware that provides such
-descriptors before adding a heap. Conventional/reclaimable Boot Services RAM
-now requires WB capability for PMM allocation, `EfiReservedMemoryType` has
+exercise the actual UC page-table fallback for WB-incapable RAM on firmware
+that provides such descriptors. Host tests cover the
+shared WB-versus-UC selector and PMM exclusion; QEMU also validates actual
+WB→UC→WB alias updates on a private PMM probe frame. Neither test establishes
+the behavior of a firmware descriptor lacking WB capability. Conventional/
+reclaimable Boot Services RAM now requires WB capability for PMM allocation,
+`EfiReservedMemoryType` has
 WB-capability-gated policy with its UC fallback exercised in QEMU, and
 persistent memory is WB-capability-gated but was absent from the tested maps.
 `EfiMemoryMappedIOPortSpace` now shares MMIO's UC policy, but no type-12
-descriptor is present in the tested OVMF maps.
+descriptor is present in the tested OVMF maps. `EfiPalCode` is kept out of PMM
+and uses WB only with complete descriptor capability, otherwise UC; no type-13
+descriptor is present in the tested maps.
 Unusable and unaccepted memory are excluded from both aliases, though neither
 descriptor type appeared in OVMF. WC
 selection is currently limited to the framebuffer and prefetchable PCI BARs
@@ -376,9 +475,10 @@ and is only runtime-tested as UC fallback on the available OVMF map. PCI
 ECAM/other segments and expansion-ROM BARs remain out of scope. QEMU OVMF had
 no unusable, unaccepted, or persistent-memory descriptors; only the generic
 alias-removal and fault/restore probe was exercised for inaccessible memory.
-General task-stack allocation remains future work. The identity-map transition
-is verified only for a single-core boot; permission probes remain kernel-mode
-QEMU checks and do not establish user-mode isolation.
+Scheduler-managed task/thread stacks, stack migration, and cross-CPU TLB
+shootdown remain future work. The identity-map transition is performed before
+AP startup; permission probes remain kernel-mode QEMU checks and do not
+establish user-mode isolation.
 
 ### Identity-Map Transition Verification
 

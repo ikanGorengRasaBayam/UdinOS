@@ -7,15 +7,22 @@ mod idt;
 mod keyboard;
 mod mouse;
 mod pci;
+mod percpu;
 mod pic;
 mod rtc;
+mod smp;
 mod stack_switch;
 
+pub(crate) const MAX_SUPPORTED_CPUS: usize = 8;
 const TSS_STACK_SLOTS: [usize; 6] = [1, 2, 3, 4, 5, 6];
 
 pub fn init_cpu() {
     gdt::init();
     idt::init();
+}
+
+pub(crate) fn logical_cpu_id() -> Option<u32> {
+    percpu::current().map(|cpu| cpu.logical_id)
 }
 
 /// Installs guarded PMM-backed stacks for RSP0 and IST1 through IST5.
@@ -86,7 +93,7 @@ pub(crate) unsafe fn initialize_guarded_exception_stacks(
     Ok(())
 }
 
-pub fn init_interrupts(rsdp_address: u64) {
+pub fn init_interrupts(rsdp_address: u64, nx_enabled: bool) {
     pic::mask_all();
     let keyboard_ready = match keyboard::initialize() {
         Ok(()) => true,
@@ -166,18 +173,43 @@ pub fn init_interrupts(rsdp_address: u64) {
             crate::serial::write_raw("PS/2 mouse IRQ12 enabled\n");
         }
     }
+    if let Err(reason) = percpu::initialize_bootstrap(apic::current_apic_id()) {
+        crate::serial::write_raw("Udin OS (Rust): bootstrap CPU-local initialization failed: ");
+        crate::serial::write_raw(reason);
+        crate::serial::write_raw("\n");
+        crate::halt();
+    }
+    crate::serial::write_raw("Bootstrap CPU-local GS base/range checks: verified\n");
+    if let Err(reason) = smp::prepare(nx_enabled) {
+        crate::serial::write_raw("SMP AP stack preparation failed; AP startup disabled: ");
+        crate::serial::write_raw(reason);
+        crate::serial::write_raw("\n");
+    }
     crate::serial::enable_rx_interrupt();
+}
+
+pub(crate) fn prepare_ap_trampoline() {
+    if let Err(reason) = smp::prepare_trampoline() {
+        crate::serial::write_raw("SMP AP trampoline preparation failed; AP startup disabled: ");
+        crate::serial::write_raw(reason);
+        crate::serial::write_raw("\n");
+    }
+}
+
+pub(crate) fn start_application_processors() -> Result<usize, &'static str> {
+    smp::start_and_verify()
 }
 
 /// # Safety
 /// The caller must keep interrupts disabled and ensure no other CPU can access
 /// PCI configuration or the active page tables concurrently.
 pub(crate) unsafe fn initialize_pci(
+    rsdp_address: u64,
     memory_map: &[udin_ubp::MemoryMapEntry],
     framebuffer: udin_ubp::FramebufferInfo,
 ) -> Result<bool, &'static str> {
     // SAFETY: The caller guarantees serialized boot-time access.
-    unsafe { pci::initialize(memory_map, framebuffer) }
+    unsafe { pci::initialize(rsdp_address, memory_map, framebuffer) }
 }
 
 pub(crate) unsafe fn call_on_stack(
@@ -206,6 +238,14 @@ pub fn drain_mouse() {
 
 pub fn drain_keyboard(consume_event: impl FnMut(udin_input::KeyEvent)) {
     keyboard::drain(consume_event);
+}
+
+pub(crate) fn queue_self_ipi_probe() -> Result<bool, &'static str> {
+    apic::queue_self_ipi_probe()
+}
+
+pub(crate) fn self_ipi_probe_count() -> u64 {
+    apic::self_ipi_count()
 }
 
 pub(crate) fn verify_write_protection_fault(address: u64) -> bool {

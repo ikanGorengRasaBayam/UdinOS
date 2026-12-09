@@ -16,7 +16,7 @@ boot:
 	cp target/x86_64-unknown-uefi/release/udinboot.efi $(BUILD_DIR)/esp/EFI/BOOT/BOOTX64.EFI
 
 kernel:
-	RUSTC_BOOTSTRAP=1 RUSTFLAGS="-C link-arg=-Tconfig/kernel.ld" cargo build -Zjson-target-spec -Z build-std=core,compiler_builtins -Z build-std-features=compiler-builtins-mem --target $(TARGET_CONFIG) -p udin-kernel --release
+	RUSTC_BOOTSTRAP=1 RUSTFLAGS="-C link-arg=-Tconfig/kernel.ld" cargo build -Zjson-target-spec -Z build-std=core,alloc,compiler_builtins -Z build-std-features=compiler-builtins-mem --target $(TARGET_CONFIG) -p udin-kernel --release
 	@mkdir -p $(BUILD_DIR)/esp
 	cp target/x86_64-udin-kernel/release/udin-kernel $(BUILD_DIR)/esp/udin-kernel.elf
 
