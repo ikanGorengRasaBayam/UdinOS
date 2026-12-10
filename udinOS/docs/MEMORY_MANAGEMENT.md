@@ -395,14 +395,57 @@ fallback, with both the APIC/NX configuration and
 `-cpu qemu64,-apic,-nx` PIC/no-NX fallback. Both boots reached the idle loop;
 the latter also verified graceful operation without NX. In these OVMF runs WC
 was not selected, so the hardware WC transition is not claimed as runtime
-verified. Pixel/rectangle rendering for the startup splash is verified;
-extended rendering and physical-hardware validation remain open.
+verified. Startup splash rendering and its successful shadow flush are checked
+through boot markers; console pixel samples and interactive redraws are checked
+by QEMU screendumps. Physical-hardware validation remains open.
 The splash uses a compact built-in uppercase/digit glyph set and fills a
 background plus accent shapes; it does not provide scrolling, terminal state,
 or keyboard text input. A QEMU screendump was checked at 1280x800, including
-the expected accent, background, title, and subtitle pixel values. A splash
-rendering error is reported to serial but does not prevent the kernel from
-booting with its serial diagnostics.
+the console header, accent stripe, and body-background pixel values. A
+framebuffer initialization or rendering error is reported to serial but does
+not prevent the kernel from booting with its serial diagnostics.
+
+### Framebuffer Shadow and Dirty Flush
+
+After heap initialization, the BSP allocates a page-rounded shadow image from
+PMM frames exposed through the normal WB HHDM. Only the small frame-index
+metadata uses the bounded 4 MiB heap; the pixel image does not consume that
+heap. Failure to reserve metadata or all backing frames rolls back acquired
+frames and disables graphical output with a serial diagnostic, leaving serial
+boot available. The GOP framebuffer retains its selected UC/WC MMIO cache
+policy; rendering code writes pixels only into the shadow image.
+
+The renderer unions clipped pixel rectangles into a dirty bounding rectangle.
+The startup splash and initial console are flushed explicitly, while keyboard/
+TTY output is rendered as a byte burst and flushed once after the BSP drains
+keyboard events. Flush snapshots and resets the dirty rectangle, restores the
+caller's interrupt-enable state, and uses naturally aligned volatile `u64`
+MMIO writes for aligned runs, with `u32` writes only for alignment edges.
+No allocator or console spinlock is held over the MMIO transfer. Interrupt
+handlers only enqueue input; the BSP remains the sole renderer and flusher.
+This does not make the console multi-writer or enable AP rendering.
+
+Host tests cover dirty-rectangle union, clipping, saturating extents, reset,
+and no-op regions. QEMU screendumps check framebuffer dimensions and known
+header/accent/body pixels after shadow flushing, `clear` visibly removes
+console text, and PageUp/PageDown are checked by comparing the scrolled image
+with the restored live view. A serial marker confirms successful shadow
+initialization and startup splash flush. The QEMU stability matrix keeps
+software emulation for deterministic CI behavior; interactive Make targets
+accept `QEMU_SMP`; they auto-enable KVM only for `QEMU_SMP=1` when `/dev/kvm`
+is accessible. KVM with 4 vCPUs was reproduced resetting during AP startup
+after `INIT deasserted`; observed runs did not reach an AP-online marker, and
+some reset before `SIPI sent`. The same 4-vCPU run reaches all APs and idle
+under software emulation, and KVM with one vCPU reaches idle. Therefore
+multi-vCPU interactive launches default to TCG until the KVM AP startup path
+is fixed. `-no-reboot` makes a guest reset visible as an exit instead of an
+opaque boot loop; `QEMU_ACCEL=-enable-kvm` remains an explicit override and is
+not recommended with multiple vCPUs for now.
+Verification for this change passed `cargo fmt --all -- --check`, all 131
+`make test` host tests, the kernel release build, and the complete
+`make qemu-test` matrix: single-vCPU APIC/NX, four-vCPU APIC, eight-vCPU APIC,
+and PIC/no-NX. Each profile passed the shadow framebuffer pixel, clear, and
+scrollback image checks.
 
 ### Cache Capability Verification
 
@@ -417,7 +460,7 @@ synthetic test now exercises the shared reclaimable-RAM policy selector and
 checks that its UC fallback candidates remain outside the PMM. The QEMU boot
 probe separately executes and verifies the live WB→UC→WB page-table transition
 on an exclusively allocated test frame; this is not firmware fallback
-validation. `make test` passed all 98 host tests and
+validation. `make test` passed all 131 host tests and
 `cargo fmt --all -- --check` passed.
 
 QEMU/OVMF Q35 with 256 MiB was booted in the default APIC/NX configuration and

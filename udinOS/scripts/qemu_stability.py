@@ -146,7 +146,7 @@ def submit_line(qmp, serial, text):
     key(qmp, serial, "ret")
 
 
-def screen_non_background_pixels(qmp, path):
+def screen_dump(qmp, path):
     qmp.hmp(f"screendump {path}")
     with open(path, "rb") as dump:
         data = dump.read()
@@ -176,6 +176,12 @@ def screen_non_background_pixels(qmp, path):
     pixel_count = int(width) * int(height)
     if len(pixels) != pixel_count * 3:
         raise ValueError("QEMU screendump has an invalid pixel payload")
+    return int(width), int(height), pixels
+
+
+def screen_non_background_pixels(qmp, path):
+    width, height, pixels = screen_dump(qmp, path)
+    pixel_count = width * height
     colors = Counter(
         pixels[offset : offset + 3] for offset in range(0, len(pixels), 3)
     )
@@ -223,12 +229,13 @@ def run_profile(name, image, ovmf_code, ovmf_vars):
                 f"unix:{qmp_path},server=on,wait=off",
             ]
         )
-        process = subprocess.Popen(
-            command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-        )
+        process = None
         qmp = None
         serial = None
         try:
+            process = subprocess.Popen(
+                command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
             wait_for_socket(qmp_path, process)
             wait_for_socket(serial_path, process)
             qmp = QmpClient(qmp_path)
@@ -365,6 +372,10 @@ def run_profile(name, image, ovmf_code, ovmf_vars):
                 ):
                     raise AssertionError("PCI MSI-X metadata is malformed")
             serial.wait_for("Framebuffer boot splash: rendered", timeout=5)
+            serial.wait_for(
+                "Framebuffer shadow buffer: WB PMM backing, dirty 64-bit flush verified",
+                timeout=5,
+            )
             serial.wait_for("Kernel idle loop: running on allocated stack", timeout=5)
             serial.wait_for("RTC periodic IRQ8 delivered 4 ticks", timeout=10)
             for marker in (
@@ -538,14 +549,39 @@ def run_profile(name, image, ovmf_code, ovmf_vars):
             before_clear = screen_non_background_pixels(
                 qmp, os.path.join(directory, "before-clear.ppm")
             )
+            width, height, console_pixels = screen_dump(
+                qmp, os.path.join(directory, "console-colors.ppm")
+            )
+            if (width, height) != (1280, 800):
+                raise AssertionError("framebuffer screendump dimensions changed")
+
+            def pixel_at(x, y):
+                offset = (y * width + x) * 3
+                return tuple(console_pixels[offset : offset + 3])
+
+            sampled_pixels = (
+                pixel_at(0, 0),
+                pixel_at(10, 34),
+                pixel_at(1279, 40),
+            )
+            if sampled_pixels != (
+                (20, 34, 55),
+                (48, 210, 190),
+                (10, 17, 31),
+            ):
+                raise AssertionError(
+                    f"shadow flush screendump console pixels are incorrect: {sampled_pixels}"
+                )
             submit_line(qmp, serial, "clear")
             serial.wait_for("shell: clear")
+            time.sleep(0.1)
             after_clear = screen_non_background_pixels(
                 qmp, os.path.join(directory, "after-clear.ppm")
             )
             if before_clear <= after_clear:
                 raise AssertionError(
-                    "clear did not reduce visible framebuffer text"
+                    f"clear did not reduce visible framebuffer text: "
+                    f"before={before_clear}, after={after_clear}"
                 )
             submit_line(qmp, serial, "help")
             serial.wait_for("Built-in commands:", count=help_count + 2)
@@ -572,8 +608,12 @@ def run_profile(name, image, ovmf_code, ovmf_vars):
                 key(qmp, serial, "ret", delay=0.02)
             key(qmp, serial, "pgup")
             serial.wait_for("PS/2 key event: PageUp down")
+            page_up = screen_dump(qmp, os.path.join(directory, "page-up.ppm"))
             key(qmp, serial, "pgdn")
             serial.wait_for("PS/2 key event: PageDown down")
+            page_down = screen_dump(qmp, os.path.join(directory, "page-down.ppm"))
+            if page_up != page_down:
+                raise AssertionError("scrollback screen did not return to the live view")
             serial.drain()
             if b"PANIC:" in serial.data or b"Unhandled interrupt vector:" in serial.data:
                 raise AssertionError("kernel reported a panic or unhandled interrupt")
@@ -585,7 +625,7 @@ def run_profile(name, image, ovmf_code, ovmf_vars):
                 except (OSError, RuntimeError, TimeoutError):
                     pass
                 qmp.close()
-            if process.poll() is None:
+            if process is not None and process.poll() is None:
                 try:
                     process.wait(timeout=5)
                 except subprocess.TimeoutExpired:

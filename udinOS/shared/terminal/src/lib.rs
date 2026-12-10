@@ -13,6 +13,61 @@ pub struct CellStyle {
     pub bold: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirtyRect {
+    pub min_x: u32,
+    pub min_y: u32,
+    pub max_x: u32,
+    pub max_y: u32,
+}
+
+pub struct DirtyRegion {
+    width: u32,
+    height: u32,
+    rect: Option<DirtyRect>,
+}
+
+impl DirtyRegion {
+    pub const fn new(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            rect: None,
+        }
+    }
+
+    pub fn include(&mut self, x: u32, y: u32, width: u32, height: u32) {
+        let max_x = x.saturating_add(width).min(self.width);
+        let max_y = y.saturating_add(height).min(self.height);
+        if x >= max_x || y >= max_y {
+            return;
+        }
+        let next = DirtyRect {
+            min_x: x,
+            min_y: y,
+            max_x,
+            max_y,
+        };
+        self.rect = Some(match self.rect {
+            Some(current) => DirtyRect {
+                min_x: current.min_x.min(next.min_x),
+                min_y: current.min_y.min(next.min_y),
+                max_x: current.max_x.max(next.max_x),
+                max_y: current.max_y.max(next.max_y),
+            },
+            None => next,
+        });
+    }
+
+    pub const fn rect(&self) -> Option<DirtyRect> {
+        self.rect
+    }
+
+    pub fn take(&mut self) -> Option<DirtyRect> {
+        self.rect.take()
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Cell {
     byte: u8,
@@ -628,7 +683,76 @@ impl<const MAX_LINE_BYTES: usize, const QUEUE_LINES: usize>
 
 #[cfg(test)]
 mod tests {
-    use super::{LineDiscipline, LineInputAction, LineQueueError, TextBuffer};
+    use super::{
+        DirtyRect, DirtyRegion, LineDiscipline, LineInputAction, LineQueueError, TextBuffer,
+    };
+
+    #[test]
+    fn dirty_region_unions_rectangles_and_clips_to_screen() {
+        let mut dirty = DirtyRegion::new(100, 80);
+        dirty.include(10, 12, 20, 15);
+        dirty.include(25, 4, 90, 12);
+        assert_eq!(
+            dirty.rect(),
+            Some(DirtyRect {
+                min_x: 10,
+                min_y: 4,
+                max_x: 100,
+                max_y: 27,
+            })
+        );
+    }
+
+    #[test]
+    fn dirty_region_clips_originating_beyond_right_and_bottom() {
+        let mut dirty = DirtyRegion::new(40, 30);
+        dirty.include(35, 25, 20, 20);
+        assert_eq!(
+            dirty.rect(),
+            Some(DirtyRect {
+                min_x: 35,
+                min_y: 25,
+                max_x: 40,
+                max_y: 30,
+            })
+        );
+    }
+
+    #[test]
+    fn dirty_region_take_resets_and_empty_or_outside_rectangles_are_noops() {
+        let mut dirty = DirtyRegion::new(20, 10);
+        assert_eq!(dirty.take(), None);
+        dirty.include(20, 0, 1, 1);
+        dirty.include(0, 10, 1, 1);
+        dirty.include(2, 2, 0, 4);
+        assert_eq!(dirty.take(), None);
+        dirty.include(1, 1, 4, 3);
+        assert_eq!(
+            dirty.take(),
+            Some(DirtyRect {
+                min_x: 1,
+                min_y: 1,
+                max_x: 5,
+                max_y: 4,
+            })
+        );
+        assert_eq!(dirty.rect(), None);
+    }
+
+    #[test]
+    fn dirty_region_clips_overflowing_extents_without_wrapping() {
+        let mut dirty = DirtyRegion::new(u32::MAX, u32::MAX);
+        dirty.include(u32::MAX - 2, u32::MAX - 3, 10, 10);
+        assert_eq!(
+            dirty.rect(),
+            Some(DirtyRect {
+                min_x: u32::MAX - 2,
+                min_y: u32::MAX - 3,
+                max_x: u32::MAX,
+                max_y: u32::MAX,
+            })
+        );
+    }
 
     #[test]
     fn writes_tabs_newlines_and_backspace() {

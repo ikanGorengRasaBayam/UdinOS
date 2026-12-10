@@ -7,6 +7,12 @@ TARGET_CONFIG := config/x86_64-udin-kernel.json
 OVMF_CODE := /usr/share/edk2/x64/OVMF_CODE.4m.fd
 OVMF_VARS := /usr/share/edk2/x64/OVMF_VARS.4m.fd
 BUILD_DIR := build
+QEMU_SMP ?= 4
+ifeq ($(QEMU_SMP),1)
+QEMU_ACCEL ?= $(shell if test -r /dev/kvm -a -w /dev/kvm; then printf '%s' '-enable-kvm'; fi)
+else
+QEMU_ACCEL ?=
+endif
 
 build: boot kernel
 
@@ -39,17 +45,19 @@ image: boot kernel
 
 run-gui: image
 	qemu-system-x86_64 -machine q35 -m 256M \
+		$(QEMU_ACCEL) -smp $(QEMU_SMP) \
 		-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
 		-drive if=pflash,format=raw,readonly=on,file=$(OVMF_VARS) \
 		-drive format=raw,file=$(BUILD_DIR)/udin-os.img,if=ide \
-		-net none -serial stdio -no-reboot
+		-net none -serial stdio -no-reboot -no-shutdown
 
 run: image
 	qemu-system-x86_64 -machine q35 -m 256M \
+		$(QEMU_ACCEL) -smp $(QEMU_SMP) \
 		-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
 		-drive if=pflash,format=raw,readonly=on,file=$(OVMF_VARS) \
 		-drive format=raw,file=$(BUILD_DIR)/udin-os.img,if=ide \
-		-net none -display none -serial stdio -no-reboot
+		-net none -display none -serial stdio -no-reboot -no-shutdown
 
 clean:
 	rm -rf build target

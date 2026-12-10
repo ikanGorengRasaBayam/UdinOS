@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Udin OS Contributors
 
-use udin_terminal::TextBuffer;
+use alloc::vec::Vec;
+use udin_memory::heap::HEAP_PAGE_SIZE;
+use udin_terminal::{DirtyRect, DirtyRegion, TextBuffer};
 use udin_ubp::FramebufferInfo;
 
 const MAX_COLUMNS: usize = 256;
@@ -32,10 +34,16 @@ const ANSI_COLORS: [(u8, u8, u8); 16] = [
 
 static mut CONSOLE_BUFFER: TextBuffer<MAX_COLUMNS, MAX_ROWS, MAX_HISTORY_LINES> = TextBuffer::new();
 static mut TEXT_CONSOLE: Option<TextConsole> = None;
+static mut SHADOW_FRAMEBUFFER: Option<ShadowFramebuffer> = None;
+
+struct ShadowFramebuffer {
+    info: FramebufferInfo,
+    frames: Vec<u64>,
+    dirty: DirtyRegion,
+}
 
 struct Renderer {
     info: FramebufferInfo,
-    virtual_base: u64,
 }
 
 impl Renderer {
@@ -50,7 +58,11 @@ impl Renderer {
         {
             return Err("framebuffer range is not safely addressable");
         }
-        Ok(Self { info, virtual_base })
+        let shadow = unsafe { &*core::ptr::addr_of!(SHADOW_FRAMEBUFFER) };
+        if shadow.as_ref().is_none_or(|shadow| shadow.info != info) {
+            return Err("shadow framebuffer is unavailable or mismatched");
+        }
+        Ok(Self { info })
     }
 
     fn fill_rect(
@@ -70,6 +82,12 @@ impl Renderer {
             return Ok(());
         }
 
+        let shadow = unsafe { &mut *core::ptr::addr_of_mut!(SHADOW_FRAMEBUFFER) };
+        let Some(shadow) = shadow.as_mut() else {
+            return Err("shadow framebuffer is not initialized");
+        };
+        shadow.dirty.include(x, y, right - x, bottom - y);
+
         for row in y..bottom {
             let row_start = self
                 .info
@@ -85,17 +103,7 @@ impl Renderer {
                 if offset_end > self.info.size {
                     return Err("framebuffer pixel exceeds its buffer");
                 }
-                let address = self
-                    .virtual_base
-                    .checked_add(offset)
-                    .ok_or("framebuffer virtual address overflow")?;
-                let address = usize::try_from(address)
-                    .map_err(|_| "framebuffer address does not fit the target")?;
-                let destination = address as *mut u32;
-                // SAFETY: GOP mapping initialized both aliases as UC, the address
-                // is checked against the validated framebuffer size, and callers
-                // render during single-core boot before enabling interrupts.
-                unsafe { core::ptr::write_volatile(destination, pixel) };
+                shadow_write_pixel(shadow, offset, pixel)?;
             }
         }
         Ok(())
@@ -158,6 +166,250 @@ impl Renderer {
         }
         Ok(())
     }
+}
+
+/// Allocates WB PMM backing for a shadow copy of the active framebuffer.
+///
+/// # Safety
+/// The caller must initialize the heap and PMM first, run on the BSP before
+/// concurrent console access, and preserve the framebuffer's existing MMIO
+/// cache policy.
+pub(crate) unsafe fn initialize_shadow(info: FramebufferInfo) -> Result<(), &'static str> {
+    if !info.is_valid() || !info.is_present() {
+        return Err("invalid framebuffer metadata for shadow allocation");
+    }
+    // SAFETY: The caller guarantees single-CPU initialization before the shadow
+    // is published to the renderer.
+    let shadow_slot = unsafe { &mut *core::ptr::addr_of_mut!(SHADOW_FRAMEBUFFER) };
+    if shadow_slot.is_some() {
+        return Err("shadow framebuffer initialized more than once");
+    }
+    let page_count_u64 = info
+        .size
+        .checked_add(HEAP_PAGE_SIZE as u64 - 1)
+        .ok_or("shadow framebuffer size overflow")?
+        / HEAP_PAGE_SIZE as u64;
+    let page_count = usize::try_from(page_count_u64)
+        .map_err(|_| "shadow framebuffer page count does not fit the target")?;
+    let mut frames = Vec::new();
+    frames
+        .try_reserve_exact(page_count)
+        .map_err(|_| "shadow framebuffer metadata allocation failed")?;
+
+    while frames.len() < page_count {
+        // SAFETY: PMM is initialized and each allocated frame remains owned by
+        // the shadow buffer until kernel shutdown.
+        let Some(frame) = (unsafe { crate::memory::allocate_frame() }) else {
+            release_shadow_frames(&mut frames)?;
+            return Err("shadow framebuffer backing exhausted physical memory");
+        };
+        let Some(virtual_address) = crate::memory::paging::physical_to_virtual(frame) else {
+            // SAFETY: This frame was just allocated and is not published.
+            let frame_released = unsafe { crate::memory::free_frame(frame) }.is_ok();
+            let prior_frames_released = release_shadow_frames(&mut frames).is_ok();
+            if !frame_released || !prior_frames_released {
+                return Err("shadow framebuffer frame rollback failed");
+            }
+            return Err("shadow framebuffer frame is outside the HHDM");
+        };
+        // SAFETY: The frame is PMM-owned RAM mapped by the WB HHDM alias and is
+        // not visible to any renderer until initialized and published.
+        unsafe { core::ptr::write_bytes(virtual_address as *mut u8, 0, HEAP_PAGE_SIZE) };
+        frames.push(frame);
+    }
+
+    *shadow_slot = Some(ShadowFramebuffer {
+        info,
+        frames,
+        dirty: DirtyRegion::new(info.width, info.height),
+    });
+    Ok(())
+}
+
+fn release_shadow_frames(frames: &mut Vec<u64>) -> Result<(), &'static str> {
+    let mut failed = false;
+    while let Some(frame) = frames.pop() {
+        // SAFETY: Initialization rollback owns this frame, and the frame is not
+        // exposed as a shadow buffer.
+        if unsafe { crate::memory::free_frame(frame) }.is_err() {
+            failed = true;
+        }
+    }
+    if failed {
+        Err("shadow framebuffer frame rollback failed")
+    } else {
+        Ok(())
+    }
+}
+
+fn shadow_write_pixel(
+    shadow: &ShadowFramebuffer,
+    byte_offset: u64,
+    pixel: u32,
+) -> Result<(), &'static str> {
+    if byte_offset
+        .checked_add(4)
+        .is_none_or(|end| end > shadow.info.size)
+    {
+        return Err("shadow framebuffer pixel exceeds its buffer");
+    }
+    let offset = usize::try_from(byte_offset)
+        .map_err(|_| "shadow framebuffer pixel offset does not fit the target")?;
+    let frame_index = offset / HEAP_PAGE_SIZE;
+    let frame_offset = offset % HEAP_PAGE_SIZE;
+    let frame = *shadow
+        .frames
+        .get(frame_index)
+        .ok_or("shadow framebuffer page index is out of bounds")?;
+    let virtual_address = crate::memory::paging::physical_to_virtual(frame)
+        .ok_or("shadow framebuffer frame is outside the HHDM")?;
+    // SAFETY: The shadow frame is PMM-owned, WB-mapped RAM, and this four-byte
+    // pixel lies fully within that backing page.
+    unsafe {
+        core::ptr::write(
+            (virtual_address as *mut u8).add(frame_offset).cast::<u32>(),
+            pixel,
+        )
+    };
+    Ok(())
+}
+
+fn shadow_read_u32(shadow: &ShadowFramebuffer, byte_offset: usize) -> Result<u32, &'static str> {
+    let frame_index = byte_offset / HEAP_PAGE_SIZE;
+    let frame_offset = byte_offset % HEAP_PAGE_SIZE;
+    let frame = *shadow
+        .frames
+        .get(frame_index)
+        .ok_or("shadow framebuffer page index is out of bounds")?;
+    let virtual_address = crate::memory::paging::physical_to_virtual(frame)
+        .ok_or("shadow framebuffer frame is outside the HHDM")?;
+    // SAFETY: Flush computes pixel-aligned offsets within validated framebuffer
+    // rows, and each 32-bit pixel remains in a single backing page.
+    Ok(unsafe {
+        core::ptr::read(
+            (virtual_address as *const u8)
+                .add(frame_offset)
+                .cast::<u32>(),
+        )
+    })
+}
+
+fn shadow_read_u64(shadow: &ShadowFramebuffer, byte_offset: usize) -> Result<u64, &'static str> {
+    let frame_index = byte_offset / HEAP_PAGE_SIZE;
+    let frame_offset = byte_offset % HEAP_PAGE_SIZE;
+    if frame_offset > HEAP_PAGE_SIZE - core::mem::size_of::<u64>() {
+        return Err("shadow framebuffer wide read crosses a backing page");
+    }
+    let frame = *shadow
+        .frames
+        .get(frame_index)
+        .ok_or("shadow framebuffer page index is out of bounds")?;
+    let virtual_address = crate::memory::paging::physical_to_virtual(frame)
+        .ok_or("shadow framebuffer frame is outside the HHDM")?;
+    // SAFETY: Destination writes are eight-byte aligned, which also aligns this
+    // source offset; the complete word lies within the mapped backing page.
+    Ok(unsafe {
+        core::ptr::read(
+            (virtual_address as *const u8)
+                .add(frame_offset)
+                .cast::<u64>(),
+        )
+    })
+}
+
+fn flush_dirty_rect(
+    shadow: &ShadowFramebuffer,
+    framebuffer_base: u64,
+    rect: DirtyRect,
+) -> Result<(), &'static str> {
+    for y in rect.min_y..rect.max_y {
+        let start = usize::try_from(
+            shadow
+                .info
+                .pixel_offset(rect.min_x, y)
+                .ok_or("dirty framebuffer row is outside its buffer")?,
+        )
+        .map_err(|_| "dirty framebuffer offset does not fit the target")?;
+        let row_bytes = usize::try_from(rect.max_x - rect.min_x)
+            .ok()
+            .and_then(|pixels| pixels.checked_mul(core::mem::size_of::<u32>()))
+            .ok_or("dirty framebuffer row size overflow")?;
+        let mut offset = start;
+        let end = offset
+            .checked_add(row_bytes)
+            .ok_or("dirty framebuffer range overflow")?;
+        if end as u64 > shadow.info.size {
+            return Err("dirty framebuffer range exceeds its buffer");
+        }
+
+        while offset < end && (framebuffer_base + offset as u64) & 7 != 0 {
+            let pixel = shadow_read_u32(shadow, offset)?;
+            // SAFETY: This aligned four-byte MMIO write is within the validated
+            // dirty row and preserves the framebuffer's UC/WC mapping policy.
+            unsafe {
+                core::ptr::write_volatile((framebuffer_base + offset as u64) as *mut u32, pixel)
+            };
+            offset += core::mem::size_of::<u32>();
+        }
+        while offset + core::mem::size_of::<u64>() <= end {
+            let pixels = shadow_read_u64(shadow, offset)?;
+            // SAFETY: This naturally aligned eight-byte MMIO write is inside
+            // the validated framebuffer row.
+            unsafe {
+                core::ptr::write_volatile((framebuffer_base + offset as u64) as *mut u64, pixels)
+            };
+            offset += core::mem::size_of::<u64>();
+        }
+        if offset < end {
+            let pixel = shadow_read_u32(shadow, offset)?;
+            // SAFETY: The final four-byte pixel is aligned and within the row.
+            unsafe {
+                core::ptr::write_volatile((framebuffer_base + offset as u64) as *mut u32, pixel)
+            };
+        }
+    }
+    Ok(())
+}
+
+/// Flushes the accumulated dirty rectangle to UC/WC framebuffer MMIO.
+///
+/// # Safety
+/// Only the BSP console consumer may render or flush. Interrupt handlers and
+/// APs must not access the shadow state or framebuffer.
+pub(crate) unsafe fn flush_console() -> Result<(), &'static str> {
+    // SAFETY: The caller guarantees a single console consumer.
+    let shadow_slot = unsafe { &mut *core::ptr::addr_of_mut!(SHADOW_FRAMEBUFFER) };
+    let Some(shadow) = shadow_slot.as_mut() else {
+        return Err("shadow framebuffer is not initialized");
+    };
+    let Some(rect) = shadow.dirty.take() else {
+        return Ok(());
+    };
+    let framebuffer_base = crate::memory::paging::physical_to_virtual(shadow.info.base)
+        .ok_or("framebuffer base is outside the HHDM")?;
+
+    let flags: u64;
+    // SAFETY: Read the prior IF state and disable interrupts while extracting
+    // the dirty region; interrupts are enabled for the potentially slow MMIO
+    // copy, then the original IF state is restored.
+    unsafe {
+        core::arch::asm!("pushfq", "pop {}", "cli", out(reg) flags);
+        core::arch::asm!("sti");
+    }
+    let flush_result = flush_dirty_rect(shadow, framebuffer_base, rect);
+    // SAFETY: Restore the caller's maskable interrupt state after the flush.
+    if flags & (1 << 9) == 0 {
+        unsafe { core::arch::asm!("cli") };
+    }
+    if flush_result.is_err() {
+        shadow.dirty.include(
+            rect.min_x,
+            rect.min_y,
+            rect.max_x - rect.min_x,
+            rect.max_y - rect.min_y,
+        );
+    }
+    flush_result
 }
 
 struct TextConsole {
@@ -350,6 +602,9 @@ pub(crate) unsafe fn initialize_text_console(info: FramebufferInfo) -> Result<()
     unsafe {
         core::ptr::addr_of_mut!(TEXT_CONSOLE).write(Some(console));
     }
+    // SAFETY: Initialization runs on the BSP after interrupt setup. The only
+    // framebuffer writer is this console, and the renderer is now published.
+    unsafe { flush_console() }?;
     Ok(())
 }
 
@@ -360,6 +615,16 @@ pub(crate) unsafe fn initialize_text_console(info: FramebufferInfo) -> Result<()
 /// consumer.
 pub(crate) unsafe fn write_console_byte(byte: u8) -> Result<(), &'static str> {
     // SAFETY: The caller guarantees exclusive access while interrupts are disabled.
+    unsafe { write_console_bytes(core::slice::from_ref(&byte)) }
+}
+
+/// Applies a burst of translated text to the console without flushing per byte.
+///
+/// # Safety
+/// The caller must disable interrupts and ensure this is the only console
+/// consumer.
+pub(crate) unsafe fn write_console_bytes(bytes: &[u8]) -> Result<(), &'static str> {
+    // SAFETY: The caller guarantees exclusive access while interrupts are disabled.
     let buffer = unsafe { &mut *core::ptr::addr_of_mut!(CONSOLE_BUFFER) };
     // SAFETY: The caller guarantees exclusive access while interrupts are disabled.
     let console_slot = unsafe { &mut *core::ptr::addr_of_mut!(TEXT_CONSOLE) };
@@ -367,26 +632,29 @@ pub(crate) unsafe fn write_console_byte(byte: u8) -> Result<(), &'static str> {
         return Err("framebuffer text console is not initialized");
     };
 
-    let old_cursor = buffer.cursor();
-    let redraw_all = buffer.write_byte(byte);
-    let new_cursor = buffer.cursor();
-    let result = if redraw_all {
-        console.render_all(buffer)
-    } else if let (Some((_, old_row)), Some((_, new_row))) = (old_cursor, new_cursor) {
-        console.draw_row(buffer, old_row).and_then(|()| {
-            if new_row == old_row {
-                Ok(())
-            } else {
-                console.draw_row(buffer, new_row)
-            }
-        })
-    } else {
-        console.render_all(buffer)
-    };
-    if result.is_err() {
-        *console_slot = None;
+    for byte in bytes {
+        let old_cursor = buffer.cursor();
+        let redraw_all = buffer.write_byte(*byte);
+        let new_cursor = buffer.cursor();
+        let result = if redraw_all {
+            console.render_all(buffer)
+        } else if let (Some((_, old_row)), Some((_, new_row))) = (old_cursor, new_cursor) {
+            console.draw_row(buffer, old_row).and_then(|()| {
+                if new_row == old_row {
+                    Ok(())
+                } else {
+                    console.draw_row(buffer, new_row)
+                }
+            })
+        } else {
+            console.render_all(buffer)
+        };
+        if result.is_err() {
+            *console_slot = None;
+            return result;
+        }
     }
-    result
+    Ok(())
 }
 
 /// Clears the visible console and its scrollback history.
@@ -504,6 +772,9 @@ pub(crate) unsafe fn render_boot_splash(info: FramebufferInfo) -> Result<(), &'s
         8,
         (105, 120, 150),
     )?;
+    // SAFETY: Splash drawing is a single-CPU boot operation and the shadow
+    // buffer is the only normal-memory rendering target.
+    unsafe { flush_console() }?;
     Ok(())
 }
 

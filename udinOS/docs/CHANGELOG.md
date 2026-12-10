@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased - interactive QEMU SMP boot-loop mitigation
+
+- Reproduced `make run` and `make run-gui` resetting repeatedly with their
+  auto-selected KVM + 4-vCPU configuration. Serial output reached AP `INIT
+  deasserted`, but did not reach AP online; diagnostic `-no-reboot` runs
+  confirmed QEMU was resetting rather than simply closing the display.
+- A controlled comparison showed TCG + 4 vCPUs reaches all APs and idle, and
+  KVM + 1 vCPU reaches idle. This isolates the failure to the current
+  multi-vCPU KVM/AP-startup combination, not the framebuffer shadow renderer
+  or general KVM availability. The exact KVM/AP startup fault remains open.
+- Interactive targets now default to TCG when `QEMU_SMP` is greater than one,
+  automatically select KVM only for one vCPU when `/dev/kvm` is accessible,
+  and pass `-no-reboot` so unexpected guest resets exit instead of looping.
+  `QEMU_ACCEL=-enable-kvm` remains available as an explicit override.
+- Self-test: timed `make run` and `make run-gui` reproduced resets with KVM
+  enabled; `make run QEMU_ACCEL=` completed the 4-vCPU AP startup, allocator
+  stress, and timer probes; `make run QEMU_SMP=1` completed the KVM single-vCPU
+  boot probes. After the mitigation, default `make run` and `make run-gui`
+  both completed 4-vCPU AP startup, allocator stress, and timer probes;
+  `make qemu-test` passed all four software-emulated profiles. Multi-vCPU KVM
+  remains unsupported pending a focused AP-startup fix.
+
 ## Unreleased - bounded kernel heap and Rust `alloc`
 
 - Added a fixed 4 MiB higher-half heap backed by PMM frames, a terminal guard

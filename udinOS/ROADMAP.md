@@ -110,8 +110,24 @@ tersedia.
 - **Framebuffer — handoff GOP dan boot splash tersedia.** Bootloader
   memvalidasi mode aktif; kernel memakai UC sebagai default dan hanya memilih
   WC jika seluruh descriptor MMIO framebuffer mengiklankan capability itu serta
-  PAT tersedia dan tidak overlap BAR non-prefetchable. Kernel menampilkan
-  splash statis lalu console teks jika metadata valid. Console menerima teks PS/2
+  PAT tersedia dan tidak overlap BAR non-prefetchable. Render menggunakan
+  shadow framebuffer WB yang dibacking frame PMM; flush dirty-rectangle ke
+  MMIO UC/WC memakai write volatile 64-bit aligned tanpa allocator lock, dan
+  pemrosesan keyboard/TTY dibatch pada BSP. Heap 4 MiB hanya menampung metadata
+  frame, bukan pixel buffer; kegagalan alokasi shadow meninggalkan jalur serial
+  tetap tersedia. Host tests memeriksa union/clipping/reset dirty region.
+  QEMU screendump memeriksa piksel header/accent/body, clear, dan pemulihan
+  tampilan live setelah PageUp/PageDown; startup flush ditandai melalui serial.
+  Validasi `make qemu-test` lulus pada profil single-vCPU APIC/NX,
+  APIC `-smp 4`, APIC `-smp 8`, dan PIC/no-NX; `make test` meluluskan 131
+  host tests serta formatting check.
+  `make run`/`run-gui` mendukung `QEMU_SMP`; KVM otomatis hanya dipakai untuk
+  1 vCPU. Uji reproduksi KVM 4-vCPU menunjukkan reset/hang saat AP startup,
+  sedangkan TCG 4-vCPU dan KVM 1-vCPU mencapai idle. Profil SMP interaktif
+  sementara memakai TCG; `-no-reboot` mencegah reset menyamar sebagai bootloop.
+  Matriks stabilitas QEMU tetap memakai emulasi software untuk CI.
+  Kernel menampilkan splash statis lalu
+  console teks jika metadata valid. Console menerima teks PS/2
   Set 1 dan mendukung wrap, backspace, newline, tab, serta scroll baris yang
   terlihat. Hingga 256 baris total disimpan sebagai scrollback dan dapat
   dinavigasi dengan PageUp/PageDown. TTY mengedit baris hingga 128 byte,
@@ -131,7 +147,10 @@ tersedia.
   heap, input, PCI BAR decoding, shell parser, dan terminal. `make qemu-test`
   membangun image lalu menjalankan QMP boot/interaksi untuk single-vCPU APIC,
   empat- dan delapan-vCPU AP startup, serta PIC/no-NX, termasuk keyboard/TTY,
-  clear framebuffer, COM1 RX, mouse, scrollback key events, dan boot probes.
+  clear framebuffer, COM1 RX, mouse, scrollback key events, framebuffer pixel
+  samples, dan boot probes. Matriks QEMU memakai emulasi software; target
+  interaktif memilih KVM hanya bila `/dev/kvm` dapat diakses dan dapat
+  dijalankan secara eksplisit dengan `QEMU_ACCEL=`.
 
 **Titik lanjut:** perluas klasifikasi cache ke reserved/device ranges lain
 hanya dengan kontrak kepemilikan dan capability yang dapat dibuktikan; jangan
@@ -623,6 +642,11 @@ memiliki aturan lifecycle dan error yang teruji.
   (Shift, Caps Lock, dan Num Lock).
 - Console teks framebuffer kini menggambar ASCII, menggemakan input keyboard,
   mendukung backspace/tab/newline, membungkus baris, dan menggulir baris tampak.
+  Render menuju shadow buffer WB berbasis frame PMM, bukan menulis piksel
+  langsung ke MMIO; flush dirty rectangle mengirim rentang berubah dengan
+  transfer 64-bit aligned dan `u32` hanya pada tepi alignment. Startup splash,
+  console awal, burst input, clear, dan scrollback melakukan flush setelah
+  batch, tanpa menahan lock allocator selama transfer MMIO.
   Buffer fixed-capacity menyimpan hingga 256 baris total; PageUp/PageDown
   menavigasi riwayat, dan output baru mengembalikan tampilan ke baris aktif.
   TTY kanonis mengedit baris hingga 128 byte, mengubah Tab menjadi satu spasi,

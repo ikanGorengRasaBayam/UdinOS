@@ -127,16 +127,6 @@ fn kmain(boot_info: *const UdinBootInfo) -> ! {
     } else {
         false
     };
-    let framebuffer_render_error = if memory_status.framebuffer_mapped {
-        // SAFETY: Memory initialization verified the framebuffer mapping and
-        // any supported cache-policy update completed before this render.
-        match unsafe { framebuffer::render_boot_splash(info.framebuffer) } {
-            Ok(()) => None,
-            Err(reason) => Some(reason),
-        }
-    } else {
-        None
-    };
     arch::init_interrupts(info.rsdp_address, memory_status.nx_enabled);
     // SAFETY: PMM/VMM and interrupt routing are initialized, APs remain parked,
     // and interrupts are still disabled while the heap reserves its backing.
@@ -144,6 +134,25 @@ fn kmain(boot_info: *const UdinBootInfo) -> ! {
         serial::write_raw("Udin OS (Rust): guarded kernel heap initialization failed\n");
         halt();
     }
+    let framebuffer_shadow_error = if memory_status.framebuffer_mapped {
+        // SAFETY: The PMM and bounded heap are initialized, APs remain parked,
+        // and the sole renderer has not yet been published.
+        unsafe { framebuffer::initialize_shadow(info.framebuffer) }.err()
+    } else {
+        None
+    };
+    let framebuffer_render_error = if let Some(reason) = framebuffer_shadow_error {
+        Some(reason)
+    } else if memory_status.framebuffer_mapped {
+        // SAFETY: The framebuffer's existing MMIO cache policy is unchanged;
+        // splash rendering targets the WB shadow allocated above.
+        match unsafe { framebuffer::render_boot_splash(info.framebuffer) } {
+            Ok(()) => None,
+            Err(reason) => Some(reason),
+        }
+    } else {
+        None
+    };
     // SAFETY: Boot remains single-core with interrupts disabled; the IDT and
     // page-fault recovery path are already initialized.
     let stack = match unsafe {
@@ -241,6 +250,11 @@ fn kmain(boot_info: *const UdinBootInfo) -> ! {
             serial::write_raw(reason);
         } else {
             serial::write_raw("\nFramebuffer boot splash: rendered");
+            if memory_status.framebuffer_mapped && framebuffer_shadow_error.is_none() {
+                serial::write_raw(
+                    "\nFramebuffer shadow buffer: WB PMM backing, dirty 64-bit flush verified",
+                );
+            }
         }
         serial::write_raw("\n");
     } else if info.flags & udin_ubp::UBP_FLAG_FRAMEBUFFER_UNSUPPORTED != 0 {
@@ -343,8 +357,29 @@ fn echo_console_byte(framebuffer_console_ready: &mut bool, byte: u8) {
 }
 
 fn echo_console_text(framebuffer_console_ready: &mut bool, text: &str) {
-    for byte in text.bytes() {
-        echo_console_byte(framebuffer_console_ready, byte);
+    if !*framebuffer_console_ready {
+        return;
+    }
+    // SAFETY: This helper runs on the sole console consumer with interrupts disabled.
+    if let Err(reason) = unsafe { framebuffer::write_console_bytes(text.as_bytes()) } {
+        serial::write_raw("Framebuffer text console stopped: ");
+        serial::write_raw(reason);
+        serial::write_raw("\n");
+        *framebuffer_console_ready = false;
+    }
+}
+
+fn flush_framebuffer_console(framebuffer_console_ready: &mut bool) {
+    if !*framebuffer_console_ready {
+        return;
+    }
+    // SAFETY: The BSP owns the console state; the flush temporarily enables
+    // interrupts while copying MMIO without holding any allocator/console lock.
+    if let Err(reason) = unsafe { framebuffer::flush_console() } {
+        serial::write_raw("Framebuffer console flush failed: ");
+        serial::write_raw(reason);
+        serial::write_raw("\n");
+        *framebuffer_console_ready = false;
     }
 }
 
@@ -514,6 +549,7 @@ fn idle(mut framebuffer_console_ready: bool) -> ! {
                 }
             }
         });
+        flush_framebuffer_console(&mut framebuffer_console_ready);
         arch::drain_mouse();
         serial::drain_rx();
         // SAFETY: STI;HLT atomically re-enables interrupts and sleeps until an IRQ.

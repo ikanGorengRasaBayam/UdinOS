@@ -41,8 +41,14 @@
   discovery accepts the active RGB, BGR, or validated bitmask mode; BLT-only
   and malformed modes are reported unsupported. The kernel draws a static startup
   splash using the mapped framebuffer, then starts a fixed-capacity text
-  console. PS/2 key events are decoded outside interrupt context and printable
-  ASCII is echoed with wrapping and visible-row scrolling. The fixed-capacity
+  console. Rendering targets a page-rounded PMM-backed WB shadow image; the
+  framebuffer MMIO mapping retains its selected UC/WC policy and is updated
+  only by dirty-rectangle flushes using aligned 64-bit writes. Keyboard/TTY
+  output is batched on the BSP, which restores the prior interrupt state and
+  holds no allocator lock during the MMIO transfer. The fixed-capacity
+  shadow metadata is heap-backed, while its pixel storage is not. PS/2 key
+  events are decoded outside interrupt context and printable ASCII is echoed
+  with wrapping and visible-row scrolling. The fixed-capacity
   buffer keeps up to 256 lines total; PageUp/PageDown navigate history, and
   new output returns the view to the live console. Canonical TTY input edits
   lines up to 128 bytes, treats Tab as one space, and submits through an
