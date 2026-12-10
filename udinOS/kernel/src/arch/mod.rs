@@ -25,6 +25,10 @@ pub(crate) fn logical_cpu_id() -> Option<u32> {
     percpu::current().map(|cpu| cpu.logical_id)
 }
 
+pub(crate) fn multiprocessor_online() -> bool {
+    smp::multiprocessor_online()
+}
+
 /// Installs guarded PMM-backed stacks for RSP0 and IST1 through IST5.
 ///
 /// # Safety

@@ -56,8 +56,8 @@ runtime, MMIO, other reserved, managed, reclaimed, above-limit, and
 otherwise-reclaimable-without-WB page counts.
 The runtime count includes descriptors carrying the UEFI runtime attribute or
 using an EFI Runtime Services Code/Data type; it may therefore overlap the
-type-specific totals.
-metadata is statically bounded to 256 regions and 1,024 free extents. PMM
+type-specific totals. Metadata is statically bounded to 256 regions and 1,024
+free extents. PMM
 access is serialized by a PMM-ranked `InterruptSpinLock`; each acquisition
 masks local maskable interrupts and protects metadata across CPUs. PMM paths
 do not allocate from the kernel heap.
@@ -98,14 +98,15 @@ The shared `no_std` allocator uses slab pages for object classes 16, 32, 64,
 128, 256, 512, 1,024, and 2,048 bytes. Larger or more highly aligned layouts
 use a first-fit contiguous page run. It is a bounded slab/page-run allocator,
 not a buddy allocator. Allocation metadata is statically bounded to the heap's
-1,024 pages. Alignment, reuse, fragmented runs, capacity exhaustion, layout
-mismatch, and double-free detection have host tests.
+1,024 pages. Alignment, reuse, mixed-layout allocation churn with live-range
+overlap checks, fragmented runs, capacity exhaustion, layout mismatch, and
+double-free detection have host tests.
 
-`GlobalAlloc` serializes access with a heap-ranked IRQ-save spin lock. A raw allocation
-that cannot fit returns null; infallible `Box`/`Vec`-style allocation failure
-uses an explicit `alloc_error_handler` diagnostic and halts instead of
-silently continuing. Invalid `dealloc` is fatal and reports the detected heap
-error. `Box`, `Vec`, `Arc`, and `BTreeMap` are exercised in the QEMU boot
+`GlobalAlloc` serializes access with a heap-ranked IRQ-save spin lock. A raw
+allocation that cannot fit returns null; infallible `Box`/`Vec`-style
+allocation failure uses an explicit `alloc_error_handler` diagnostic and
+halts instead of silently continuing. Invalid `dealloc` is fatal and reports
+the detected heap error. `Box`, `Vec`, `Arc`, and `BTreeMap` are exercised in the QEMU boot
 self-test. The same allocator is exercised concurrently by APs in the QEMU
 four- and eight-CPU profiles using repeated `Box`/`Vec` allocations. The heap
 is fixed-size and does not provide per-task arenas, virtual growth, guard pages
@@ -114,7 +115,7 @@ do not enter VMM or PMM while holding the heap lock.
 
 ### Guard Pages and Kernel Execution Stack
 
-The VMM supports up to 64 explicit 4 KiB guard-page reservations. Reservations
+The VMM supports up to 128 explicit 4 KiB guard-page reservations. Reservations
 must be canonical and currently unmapped; reserving a mapped page fails.
 `map_page` checks the reservation before allocating page-table frames or
 modifying page tables, and a reservation is removed only through the explicit
@@ -143,18 +144,28 @@ In addition to these fixed boot-time stacks, the kernel provides a bounded
 `KernelStack` allocator over a 64-slot virtual arena beginning at
 `0xffffa00000000000`. Slots use a 128-KiB stride, with the lowest 4-KiB page
 left unmapped and up to 16 writable/NX pages above it. Returned stack tops are
-16-byte aligned. A generation token detects stale handles and double release.
+16-byte aligned. The token exposes its slot read-only and the backing metadata
+is opaque, so callers cannot mutate the slot/frame list accepted by release. A
+checked 64-bit generation token detects stale handles and double release; a
+slot at generation exhaustion is permanently excluded rather than wrapping to
+a value that could validate an old token.
 Allocation rolls back already mapped pages, PMM frames, and the guard
 reservation when PMM allocation or page mapping fails; rollback failures are
-reported as errors rather than treated as success.
+reported as errors rather than treated as success. If page cleanup or guard
+release fails while freeing a stack, the slot remains active and cannot be
+cancelled or reused; callers must propagate the error rather than resume normal
+allocation with a partially released stack.
 
-Dynamic slots become permanently associated with the logical CPU that first
-uses them, including after release. A handle must stay on that CPU and the
-stack must remain inactive while being released. This ownership constraint
-allows local `invlpg` to safely cover slot reuse without a cross-CPU TLB
-shootdown. The original UEFI stack remains mapped, and static TSS stack storage
-remains available as a fallback but is no longer the active TSS target after
-successful setup. UBP is consumed and ACPI parsed before the stack switch.
+After a dynamic stack is successfully backed, its slot becomes permanently
+associated with that logical CPU, including after release. An abandoned
+reservation or a PMM/VMM failure whose rollback completes does not pin an
+otherwise unused slot; rollback failure keeps the slot reserved. A handle must
+stay on its owner CPU and the stack must remain inactive while being released.
+This ownership constraint allows local `invlpg` to safely cover slot reuse
+without a cross-CPU TLB shootdown. The original UEFI stack remains mapped, and
+static TSS stack storage remains available as a fallback but is no longer the
+active TSS target after successful setup. UBP is consumed and ACPI parsed before
+the stack switch.
 Page-table operations then use the HHDM, and APIC/IOAPIC registers are accessed
 through their UC HHDM aliases. From the guarded higher-half stack, the kernel
 clears PML4 entry 0 and flushes global and non-global translations. The
@@ -164,19 +175,49 @@ inactive UEFI stack and static TSS fallback remain mapped through the HHDM.
 one-way order `KStack -> Heap -> VMM -> PMM`. Rank state is tracked per logical
 CPU; an inversion or same-rank re-entry is fatal. The VMM serializes
 page-table/guard-registry metadata and may acquire PMM while it holds VMM.
+The boot lock-order probe reads back each active rank and its restoration after
+each guard is dropped. Before AP startup, unknown CPU identity uses the BSP
+rank slot for serialized boot operations; after SMP is online, an invalid CPU
+identity fails-stop instead of aliasing the BSP rank state.
 Page-table mutations still invalidate the local CPU only, so general mappings
 must not be concurrently accessed or removed from another CPU without a
-shootdown protocol. Kernel dynamic stack slots avoid this case through their
-permanent CPU ownership.
+shootdown protocol. To fail closed, once APs are online the VMM rejects
+map/unmap and guard reserve/release operations outside the kernel stack arena,
+and rejects stack-arena mutations unless the current CPU holds the `KStack`
+lock. Permission and cache-policy mutations are rejected entirely while APs
+are online with `PagingError::SmpMutationUnsupported`. The stack-arena
+exception is used by the CPU-affine allocator;
+its virtual page-table hierarchy is pre-established by the boot/AP stack
+mappings before the AP page-table root is cloned. This guard is a safety
+boundary, not a substitute for cross-CPU TLB shootdown.
 
 The QEMU BSP probe checks a dynamic stack's non-present guard fault, writes and
 reads the bottom and top mapped boundaries, and verifies 16-byte alignment.
+Host tests verify the 64-slot allocator capacity and exhaustion behavior. The
+guard registry has 128 entries so the heap guard and all 64 kernel-stack slots
+can be reserved concurrently. The boot-time BSP probe does not consume all
+remaining dynamic slots because successful reservations are permanently
+CPU-affine and would otherwise reserve them away from APs.
 Host tests exercise slot capacity/reuse, CPU ownership, double-free/stale
-handles, and rollback after simulated PMM exhaustion or VMM map failure. On
+handles, rollback after simulated PMM exhaustion or VMM map failure, and
+fail-closed behavior when page cleanup or guard release fails. On
 QEMU `-smp 4` and `-smp 8`, every AP performs 32 concurrent heap and guarded
-stack allocate/access/release cycles before parking again.
+stack allocate/access/release cycles before parking again. The QEMU SMP gate
+verifies that direct map/unmap/guard mutations are rejected without the
+`KStack` lock, including attempts inside the stack arena; the subsequent AP
+stress confirms that the allocator's locked path can still mutate its pinned
+stack slots.
+The SMP lock probe uses a shared ranked lock held by the BSP until each AP
+reports a failed `try_lock` and enters blocking `lock()` acquisition. After
+the BSP releases it, all CPUs update a protected counter, which must equal the
+CPU count. The QEMU matrix verifies this on both 4- and 8-vCPU profiles.
+`try_lock` also preserves the caller's IF state on failure in the boot probe.
+This does not establish that acquiring these locks from an ISR is safe; NMI
+and machine-check handlers must not use them. A CPU blocked in `lock()` keeps
+maskable interrupts disabled, so a future TLB shootdown protocol must not wait
+for an IPI handler on a CPU that can be spinning on a lock held by the sender.
 
-For this milestone, `make test` passed 121 host tests, `cargo fmt --all -- --
+For this milestone, `make test` passed 127 host tests, `cargo fmt --all -- --
 check` passed, `make build` completed, and the full `make qemu-test` matrix
 passed: APIC/NX with 1, 4, and 8 vCPUs plus PIC/no-NX. Cargo reports a
 future-incompatibility notice from the toolchain's `core` build-std source

@@ -30,6 +30,8 @@ const CR0_WRITE_PROTECT: u64 = 1 << 16;
 const CR4_PAGE_GLOBAL: u64 = 1 << 7;
 const CR4_PCIDE: u64 = 1 << 17;
 const VMM_TEST_ADDRESS: u64 = 0xffff_9000_0040_1000;
+const KERNEL_STACK_ARENA_BASE: u64 = 0xffff_a000_0000_0000;
+const KERNEL_STACK_ARENA_SIZE: u64 = 64 * 128 * 1024;
 const IDENTITY_MAP_PROBE_VALUE: u64 = 0x4944_454e_5449_5459;
 const POST_TRANSITION_VMM_PROBE_VALUE: u64 = 0x564d_4d5f_4848_444d;
 
@@ -42,6 +44,24 @@ static VMM_LOCK: InterruptSpinLock<()> = InterruptSpinLock::new_ranked((), VMM_L
 
 pub(crate) fn nx_enabled() -> bool {
     NX_ENABLED.load(Ordering::Acquire)
+}
+
+pub(crate) fn verify_smp_mutation_gate() -> bool {
+    crate::arch::multiprocessor_online()
+        && ensure_runtime_mapping_supported(KERNEL_STACK_ARENA_BASE)
+            == Err(PagingError::SmpMutationUnsupported)
+        && ensure_runtime_mapping_supported(VMM_TEST_ADDRESS)
+            == Err(PagingError::SmpMutationUnsupported)
+        // SAFETY: Each operation must fail at the runtime policy gate before
+        // validating or mutating the supplied address/frame.
+        && unsafe {
+            map_page(KERNEL_STACK_ARENA_BASE, 0, PageFlags::READ_ONLY)
+                == Err(PagingError::SmpMutationUnsupported)
+                && reserve_guard_page(KERNEL_STACK_ARENA_BASE)
+                    == Err(PagingError::SmpMutationUnsupported)
+                && unmap_page(KERNEL_STACK_ARENA_BASE)
+                    == Err(PagingError::SmpMutationUnsupported)
+        }
 }
 
 #[used]
@@ -113,6 +133,7 @@ pub enum PagingError {
     GuardPageReserved,
     GuardPageMapped,
     GuardPageRegistry(GuardPageError),
+    SmpMutationUnsupported,
     VerificationFailed,
 }
 
@@ -784,6 +805,9 @@ pub(crate) unsafe fn try_enable_write_combining_range(
     length: u64,
     entries: &[udin_ubp::MemoryMapEntry],
 ) -> Result<bool, PagingError> {
+    if crate::arch::multiprocessor_online() {
+        return Err(PagingError::SmpMutationUnsupported);
+    }
     let physical_end = physical_start
         .checked_add(length)
         .ok_or(PagingError::InvalidMmioRange)?;
@@ -829,6 +853,9 @@ unsafe fn set_cache_policy_range(
     length: u64,
     policy: CachePolicy,
 ) -> Result<(), PagingError> {
+    if crate::arch::multiprocessor_online() {
+        return Err(PagingError::SmpMutationUnsupported);
+    }
     let _vmm = VMM_LOCK.lock();
     unsafe {
         set_cache_policy_range_inner(physical_start, length, policy, CacheRangeAccess::Reserved)
@@ -1320,6 +1347,7 @@ pub(crate) unsafe fn map_page(
     physical_address: u64,
     flags: PageFlags,
 ) -> Result<(), PagingError> {
+    ensure_runtime_mapping_supported(virtual_address)?;
     let _vmm = VMM_LOCK.lock();
     // SAFETY: The lock serializes all page-table and PMM operations in this VMM path.
     unsafe { map_page_locked(virtual_address, physical_address, flags) }
@@ -1400,6 +1428,7 @@ unsafe fn map_page_locked(
 /// not being concurrently used. The VMM lock serializes page-table and
 /// registry metadata and masks local maskable interrupts.
 pub(crate) unsafe fn reserve_guard_page(virtual_address: u64) -> Result<(), PagingError> {
+    ensure_runtime_mapping_supported(virtual_address)?;
     let _vmm = VMM_LOCK.lock();
     // SAFETY: The lock serializes the page table and guard registry.
     unsafe { reserve_guard_page_locked(virtual_address) }
@@ -1433,6 +1462,7 @@ unsafe fn reserve_guard_page_locked(virtual_address: u64) -> Result<(), PagingEr
 /// The caller must own the guard reservation and ensure no user relies on it
 /// concurrently. The VMM lock serializes registry metadata.
 pub(crate) unsafe fn release_guard_page(virtual_address: u64) -> Result<(), PagingError> {
+    ensure_runtime_mapping_supported(virtual_address)?;
     let _vmm = VMM_LOCK.lock();
     // SAFETY: The lock serializes the guard registry.
     unsafe { release_guard_page_locked(virtual_address) }
@@ -1458,6 +1488,7 @@ fn guard_page_is_reserved(virtual_address: u64) -> bool {
 /// done. The VMM lock serializes page-table/PMM metadata and masks local
 /// maskable interrupts; TLB invalidation is local to the calling CPU.
 pub(crate) unsafe fn unmap_page(virtual_address: u64) -> Result<PageMapping, PagingError> {
+    ensure_runtime_mapping_supported(virtual_address)?;
     let _vmm = VMM_LOCK.lock();
     // SAFETY: The lock serializes all page-table and PMM operations in this VMM path.
     unsafe { unmap_page_locked(virtual_address) }
@@ -1523,9 +1554,24 @@ unsafe fn unmap_page_locked(virtual_address: u64) -> Result<PageMapping, PagingE
 /// interrupts. The caller must ensure other CPUs do not depend on stale
 /// permissions because TLB invalidation is local.
 unsafe fn protect_page(virtual_address: u64, flags: PageFlags) -> Result<PageMapping, PagingError> {
+    if crate::arch::multiprocessor_online() {
+        return Err(PagingError::SmpMutationUnsupported);
+    }
     let _vmm = VMM_LOCK.lock();
     // SAFETY: The lock serializes page-table and PMM operations in this VMM path.
     unsafe { protect_page_locked(virtual_address, flags) }
+}
+
+fn ensure_runtime_mapping_supported(virtual_address: u64) -> Result<(), PagingError> {
+    let stack_arena_end = KERNEL_STACK_ARENA_BASE + KERNEL_STACK_ARENA_SIZE;
+    if crate::arch::multiprocessor_online() {
+        if !(KERNEL_STACK_ARENA_BASE..stack_arena_end).contains(&virtual_address)
+            || !crate::sync::kernel_stack_lock_held()
+        {
+            return Err(PagingError::SmpMutationUnsupported);
+        }
+    }
+    Ok(())
 }
 
 unsafe fn protect_page_locked(

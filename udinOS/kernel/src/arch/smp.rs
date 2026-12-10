@@ -4,10 +4,12 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::arch::global_asm;
+use core::hint::spin_loop;
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use super::{apic, gdt, idt, percpu, MAX_SUPPORTED_CPUS};
 use crate::memory::stack::{self, GuardedStack};
+use crate::sync::{InterruptSpinLock, HEAP_LOCK_RANK};
 
 const AP_STACKS_PER_CPU: usize = 6;
 const AP_STACK_SLOT_BASE: usize = 7;
@@ -28,6 +30,7 @@ const SMP_COMPLETE: u32 = 5;
 const SMP_INCOMPLETE: u32 = 6;
 const AP_STARTUP_TIMEOUT_TICKS: u64 = 100;
 const MEMORY_STRESS_ITERATIONS: u32 = 32;
+const LOCK_CONTENTION_SPIN_LIMIT: usize = 10_000_000;
 
 static SMP_STATE: AtomicU32 = AtomicU32::new(SMP_UNINITIALIZED);
 static AP_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -46,6 +49,13 @@ static MEMORY_STRESS_DONE: [AtomicU32; MAX_SUPPORTED_CPUS] =
     [const { AtomicU32::new(0) }; MAX_SUPPORTED_CPUS];
 static MEMORY_STRESS_FAILED: [AtomicBool; MAX_SUPPORTED_CPUS] =
     [const { AtomicBool::new(false) }; MAX_SUPPORTED_CPUS];
+static LOCK_CONTENTION_LOCK: InterruptSpinLock<u64> =
+    InterruptSpinLock::new_ranked(0, HEAP_LOCK_RANK);
+static LOCK_CONTENTION_OBSERVED: [AtomicBool; MAX_SUPPORTED_CPUS] =
+    [const { AtomicBool::new(false) }; MAX_SUPPORTED_CPUS];
+static LOCK_CONTENTION_DONE: [AtomicBool; MAX_SUPPORTED_CPUS] =
+    [const { AtomicBool::new(false) }; MAX_SUPPORTED_CPUS];
+static LOCK_CONTENTION_ABORT: AtomicBool = AtomicBool::new(false);
 static NX_ENABLED: AtomicU32 = AtomicU32::new(0);
 static mut AP_GUARDED_STACKS: [[Option<GuardedStack>; AP_STACKS_PER_CPU]; MAX_SUPPORTED_CPUS] =
     [const { [None; AP_STACKS_PER_CPU] }; MAX_SUPPORTED_CPUS];
@@ -577,18 +587,89 @@ pub(super) fn start_and_verify() -> Result<usize, &'static str> {
     Ok(ap_count + 1)
 }
 
+pub(super) fn multiprocessor_online() -> bool {
+    SMP_STATE.load(Ordering::Acquire) == SMP_COMPLETE && AP_COUNT.load(Ordering::Acquire) != 0
+}
+
 fn run_memory_allocator_stress(ap_count: usize) -> Result<(), &'static str> {
+    if !crate::memory::paging::verify_smp_mutation_gate() {
+        return Err("runtime VMM mutation policy verification failed");
+    }
+    crate::serial::write_raw(
+        "SMP VMM mutation gate: stack changes require KStack lock; unguarded changes rejected\n",
+    );
+    for logical_id in 0..=ap_count {
+        LOCK_CONTENTION_OBSERVED[logical_id].store(false, Ordering::Relaxed);
+        LOCK_CONTENTION_DONE[logical_id].store(false, Ordering::Relaxed);
+    }
+    LOCK_CONTENTION_ABORT.store(false, Ordering::Release);
+    let mut contention_guard = LOCK_CONTENTION_LOCK.lock();
+    *contention_guard = 0;
     MEMORY_STRESS_START.store(true, Ordering::Release);
     for logical_id in 1..=ap_count {
         let Some((_, apic_id)) = apic::processor_identity(logical_id) else {
+            LOCK_CONTENTION_ABORT.store(true, Ordering::Release);
+            drop(contention_guard);
             return Err("AP identity disappeared before allocator stress");
         };
-        apic::send_fixed_ipi(apic_id, apic::CROSS_CPU_IPI_VECTOR)?;
+        if let Err(error) = apic::send_fixed_ipi(apic_id, apic::CROSS_CPU_IPI_VECTOR) {
+            LOCK_CONTENTION_ABORT.store(true, Ordering::Release);
+            drop(contention_guard);
+            return Err(error);
+        }
     }
+
+    let mut spin_count = 0usize;
+    while !(1..=ap_count)
+        .all(|logical_id| LOCK_CONTENTION_OBSERVED[logical_id].load(Ordering::Acquire))
+    {
+        if spin_count == LOCK_CONTENTION_SPIN_LIMIT {
+            LOCK_CONTENTION_ABORT.store(true, Ordering::Release);
+            drop(contention_guard);
+            return Err("APs did not contend on the shared interrupt spin lock");
+        }
+        spin_count += 1;
+        spin_loop();
+    }
+    drop(contention_guard);
+
+    {
+        let mut guard = LOCK_CONTENTION_LOCK.lock();
+        *guard = guard.wrapping_add(1);
+    }
+    LOCK_CONTENTION_DONE[0].store(true, Ordering::Release);
 
     let deadline = crate::time::monotonic_snapshot()
         .pit_ticks
         .saturating_add(AP_STARTUP_TIMEOUT_TICKS * 10);
+    loop {
+        let mut complete = true;
+        for logical_id in 1..=ap_count {
+            if MEMORY_STRESS_FAILED[logical_id].load(Ordering::Acquire) {
+                return Err("an AP failed the shared interrupt spin lock test");
+            }
+            complete &= LOCK_CONTENTION_DONE[logical_id].load(Ordering::Acquire);
+        }
+        if complete {
+            break;
+        }
+        if crate::time::monotonic_snapshot().pit_ticks >= deadline {
+            return Err("AP shared interrupt spin lock test timed out");
+        }
+        enable_interrupts_and_halt();
+    }
+
+    let expected_lock_updates = (ap_count + 1) as u64;
+    let observed_lock_updates = *LOCK_CONTENTION_LOCK.lock();
+    if observed_lock_updates != expected_lock_updates {
+        return Err("shared interrupt spin lock counter was corrupted");
+    }
+    crate::serial::write_raw("SMP lock contention: ");
+    crate::write_decimal((ap_count + 1) as u64);
+    crate::serial::write_raw(" CPUs passed blocked lock acquisition; counter ");
+    crate::write_decimal(observed_lock_updates);
+    crate::serial::write_raw(": PASS\n");
+
     loop {
         let mut complete = true;
         for logical_id in 1..=ap_count {
@@ -768,7 +849,7 @@ extern "C" fn ap_entry(logical_id: u64, expected_apic_id: u64) -> ! {
         // allocator stress barrier.
         unsafe { core::arch::asm!("sti", "hlt", options(nomem, nostack)) };
         if MEMORY_STRESS_START.load(Ordering::Acquire) {
-            if run_allocator_stress(logical_id) {
+            if run_lock_contention_worker(logical_id) && run_allocator_stress(logical_id) {
                 MEMORY_STRESS_DONE[logical_id].store(MEMORY_STRESS_ITERATIONS, Ordering::Release);
             } else {
                 MEMORY_STRESS_FAILED[logical_id].store(true, Ordering::Release);
@@ -781,6 +862,22 @@ extern "C" fn ap_entry(logical_id: u64, expected_apic_id: u64) -> ! {
         // SAFETY: The AP completed its bounded test and remains parked.
         unsafe { core::arch::asm!("sti", "hlt", options(nomem, nostack)) };
     }
+}
+
+fn run_lock_contention_worker(logical_id: usize) -> bool {
+    if LOCK_CONTENTION_ABORT.load(Ordering::Acquire) || LOCK_CONTENTION_LOCK.try_lock().is_some() {
+        return false;
+    }
+    LOCK_CONTENTION_OBSERVED[logical_id].store(true, Ordering::Release);
+    if LOCK_CONTENTION_ABORT.load(Ordering::Acquire) {
+        return false;
+    }
+
+    let mut guard = LOCK_CONTENTION_LOCK.lock();
+    *guard = guard.wrapping_add(1);
+    drop(guard);
+    LOCK_CONTENTION_DONE[logical_id].store(true, Ordering::Release);
+    true
 }
 
 fn run_allocator_stress(logical_id: usize) -> bool {

@@ -16,7 +16,7 @@ pub mod stack;
 
 pub const MAX_MEMORY_REGIONS: usize = 256;
 pub const MAX_FREE_RANGES: usize = 1024;
-pub const MAX_GUARD_PAGES: usize = 64;
+pub const MAX_GUARD_PAGES: usize = 128;
 pub const MAX_MAPPED_PHYSICAL_ADDRESS: u64 = 512 * 1024 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

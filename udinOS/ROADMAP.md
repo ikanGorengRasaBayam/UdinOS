@@ -15,7 +15,7 @@ tersedia.
   diagnostik exception, xAPIC/IOAPIC dengan fallback PIC, PIT, timer Local APIC,
   self-IPI xAPIC lokal, PS/2 keyboard/mouse, COM1 RX, dan RTC telah diuji di
   QEMU. Exception masih fatal kecuali #PF yang cocok persis dengan probe
-  permission boot.   INIT/SIPI dan IPI lintas CPU kini lulus pada profil QEMU
+  permission boot. INIT/SIPI dan IPI lintas CPU kini lulus pada profil QEMU
   empat- dan delapan-vCPU; AP juga menjalankan stress alokasi heap/stack 32
   siklus secara serentak. Scheduler/pekerjaan kernel umum pada AP, migrasi
   stack, transisi address space SMP, x2APIC, dan validasi NMI/MCE fisik masih
@@ -100,7 +100,8 @@ tersedia.
   `BTreeMap`. Heap dan allocator frame memakai `InterruptSpinLock`; perubahan
   PMM/VMM/heap/stack mengikuti rank `KStack -> Heap -> VMM -> PMM`.
   Allocator stack dinamis berkapasitas 64 slot dengan guard page, rollback,
-  generation handle, dan slot yang terikat permanen ke logical CPU pemilik.
+  generation handle, dan pinning permanen ke CPU hanya setelah backing sukses;
+  reservasi batal/rollback tuntas tidak menghabiskan kapasitas CPU lain.
   QEMU empat/delapan CPU menjalankan siklus alokasi heap dan stack secara
   serentak di AP. Ini bukan buddy allocator atau allocator virtual yang dapat
   tumbuh; migrasi stack lintas-CPU dan shootdown TLB umum belum tersedia.
@@ -285,15 +286,18 @@ recovery tetap menjadi batas dukungan dan pekerjaan lanjutan.
   satu halaman di dalamnya; smoke test QEMU memverifikasi fault write-protect
   dan NX lalu memulihkan mapping pada alias HHDM. Uji ini kernel-mode; belum
   membuktikan isolasi user-space atau penggabungan kembali huge page.
-- Registry guard page VMM menerima hingga 64 halaman virtual canonical yang
+- Registry guard page VMM menerima hingga 128 halaman virtual canonical yang
   belum dipetakan; mapping ke alamat terdaftar ditolak sebelum alokasi tabel
   atau mutasi page table. Probe QEMU memverifikasi #PF non-present yang tepat
   serta tidak adanya perubahan jumlah frame pada percobaan mapping.
 - Lock PMM/VMM/heap/stack memakai `InterruptSpinLock` dengan rank per logical
   CPU dan urutan satu arah `KStack -> Heap -> VMM -> PMM`; pelanggaran urutan
   adalah fatal. PMM/VMM memakai metadata statis dan tidak meminta heap dari
-  critical section. Mutasi page-table diserialisasi, tetapi invalidasi TLB
-  tetap lokal; operasi address-space umum lintas-CPU belum didukung.
+  critical section. Setelah AP online, VMM menolak mutasi mapping/guard di
+  luar arena `KernelStack` dan menolak perubahan permission/cache policy;
+  arena stack tetap CPU-affine. Gate QEMU memverifikasi penolakan mapping umum
+  dan penerimaan alamat arena stack. Shootdown TLB lintas-CPU belum tersedia,
+  sehingga operasi address-space umum tetap belum didukung.
 - Stack bootstrap kernel 64 KiB dialokasikan dari PMM pada rentang virtual
   khusus, dengan guard page 4 KiB di bawahnya. Setiap halaman stack dipetakan
   writable dan NX saat CPU mendukungnya; boot menguji guard #PF dan akses
@@ -306,8 +310,10 @@ recovery tetap menjadi batas dukungan dan pekerjaan lanjutan.
   statis tetap menjadi fallback; ini belum menyediakan stack task/thread.
 - Allocator `KernelStack` kini menyediakan 64 slot virtual tetap dengan stride
   128 KiB. Tiap slot menjaga halaman terbawah 4 KiB tetap unmapped dan
-  memetakan hingga 16 halaman stack writable/NX bila didukung. Top stack
-  16-byte aligned; token generation menolak double-free/stale handle.
+memetakan hingga 16 halaman stack writable/NX bila didukung. Top stack
+16-byte aligned; token 64-bit checked dan backing opaque menolak mutasi
+metadata dari caller, double-free/stale handle, serta wrap generation.
+Slot yang generation-nya habis tidak kembali dipakai.
   Kegagalan PMM/VMM mengembalikan mapping/frame yang sudah dibuat dan guard.
   Slot dinamis diikat ke logical CPU dan tidak boleh dimigrasikan; ini menjaga
   reuse slot tetap pada TLB lokal karena shootdown TLB umum belum ada.
@@ -376,25 +382,44 @@ dan NX bila tersedia setelah AP resources disiapkan; halaman guard di ujung
 diuji dengan #PF non-present. `GlobalAlloc` mengembalikan null saat kapasitas
 habis, sementara `alloc_error_handler` melaporkan ukuran lalu menghentikan
 kernel secara eksplisit; deallocation invalid/double-free menghasilkan
-diagnostik fatal. Host tests memeriksa alignment, reuse, fragmentasi,
-out-of-memory, dan double-free. QEMU menguji hal tersebut bersama alokasi nyata
+diagnostik fatal. Host tests memeriksa alignment, reuse, campuran layout,
+overlap rentang live, fragmentasi, out-of-memory, dan double-free. QEMU menguji
+hal tersebut bersama alokasi nyata
 `Box`, `Vec`, `Arc`, dan `BTreeMap`. `alloc` ditambahkan ke build-std untuk
 target custom. Gate heap bounded lulus pada APIC/NX, APIC empat/delapan CPU,
 dan PIC/no-NX. Ini bukan buddy allocator; rentang backing 4 MiB dipetakan
 permanen.
 
 **Progress lock SMP dan `KernelStack`:** urutan lock ber-rank
-`KStack -> Heap -> VMM -> PMM` diverifikasi saat boot; AP stress membuat
+`KStack -> Heap -> VMM -> PMM` dan nilai rank aktif saat lock/drop diverifikasi
+saat boot; AP stress membuat
 `Box`/`Vec` dan mengalokasikan, menyentuh, lalu melepas stack ber-guard sebanyak
 32 siklus per AP. Host test mencakup rollback saat PMM OOM/VMM gagal,
 kapasitas 64 slot, reuse, serta double-free/stale token. Probe QEMU BSP
 memverifikasi #PF non-present guard, akses halaman stack terbawah dan puncak,
-serta alignment top 16-byte. Slot runtime dipin ke logical CPU pemilik untuk
-menghindari reuse lintas-core tanpa TLB shootdown. Batas ini tidak mendukung
+serta alignment top 16-byte. Kapasitas registry guard page dinaikkan menjadi
+128 agar heap guard dan seluruh 64 slot stack
+memiliki reservasi bersamaan. Slot dynamic dipin permanen ke CPU setelah
+backing berhasil dibuat; reservasi batal atau kegagalan PMM/VMM dengan rollback
+lengkap tidak mengunci kapasitas arena untuk CPU tersebut. Slot aktif yang gagal
+rollback tetap disimpan untuk mencegah reuse berbahaya. Pinning menghindari
+reuse lintas-core tanpa TLB shootdown. Batas ini tidak mendukung
 migrasi stack atau VMM address-space mutation umum ketika core lain dapat
 memegang terjemahan terkait.
+VMM kini menegakkan batas tersebut saat runtime dengan
+`PagingError::SmpMutationUnsupported`: setelah AP online, operasi map/unmap
+dan guard reserve/release di luar arena stack ditolak. Mutasi di dalam arena
+juga ditolak kecuali CPU pemanggil memegang lock `KStack`; perubahan permission
+dan cache policy tetap ditolak. Probe QEMU memverifikasi penolakan API langsung
+tanpa lock, lalu AP stress menguji jalur allocator yang memegang lock.
+`make test` (127 host tests),
+format-check, `make build`, dan seluruh `make qemu-test` lulus setelah
+perubahan ini.
+Setelah SMP online, lock rank tidak lagi memakai slot BSP sebagai fallback
+ketika identitas CPU invalid; kondisi tersebut sekarang fail-stop agar dua CPU
+tidak merusak tracking rank per-CPU.
 
-Gate implementasi lulus: `make test` (121 host tests),
+Gate implementasi lulus: `make test` (127 host tests),
 `cargo fmt --all -- --check`, `make build`, dan `make qemu-test`. Matriks
 QEMU/OVMF Q35 256 MiB
 meloloskan APIC/NX satu CPU, `-smp 4` (3 AP), `-smp 8` (7 AP), dan PIC/no-NX;
@@ -458,9 +483,15 @@ sesuai kontrak UBP. Hasil dan batas verifikasi ada di
   sebelumnya. Guard menonaktifkan interrupt maskable lokal sampai lock dilepas.
 - Progress IRQ-safe lock: smoke test boot mengulang 32 akuisisi dengan IF awal
   mati dan 32 dengan IF awal hidup, memeriksa nilai terlindungi serta status IF
-  saat guard aktif/setelah drop. `make qemu-test` meloloskan APIC/NX dan
-  PIC/no-NX. Ini belum menguji kontensi multi-core atau penggunaan lock oleh ISR;
-  lock non-reentrant dan tidak boleh dipakai dari NMI/MCE handler.
+  saat guard aktif/setelah drop. `try_lock` kini juga mengembalikan None tanpa
+  mengubah status IF ketika lock sedang dipegang.
+- Progress kontensi SMP lock: pada profil APIC `-smp 4` dan `-smp 8`, BSP
+  menahan lock ranked bersama sampai setiap AP melaporkan kegagalan `try_lock`,
+  lalu AP masuk ke akuisisi `lock()` blocking sebelum BSP melepas lock. Counter
+  akhir harus sama dengan jumlah CPU. `make qemu-test` meloloskan matriks penuh,
+  termasuk kedua profil itu. Ini menguji jalur lock blocking dan pemulihan IF
+  ketika `try_lock` gagal, tetapi belum menguji penggunaan lock dari ISR; lock
+  non-reentrant dan tidak boleh dipakai dari NMI/MCE handler.
 - Vector xAPIC 70 kini mengirim self-IPI fixed-delivery dengan polling ICR
   berbatas, lalu handler menghitung dan meng-EOI interrupt tersebut.
 - Progress self-IPI: `make qemu-test` memverifikasi tepat satu delivery pada
@@ -717,4 +748,4 @@ syarat siap pakai dasar kecuali memang telah selesai dan diverifikasi.
 
 Perbarui bagian **Status Saat Ini**, status fase, dan gate terkait setiap kali
 ada milestone yang benar-benar diuji. Cantumkan perintah, konfigurasi, dan hasil
-penting di dokumen teknis terkait, bukan hanya menandai kotak selesai.
+lanjutkan lagi apa yang belum dirasa stabil/butuh pengstabilan fitur, dan jangan lupa di catat dokumentasinyapenting di dokumen teknis terkait, bukan hanya menandai kotak selesai.

@@ -263,4 +263,70 @@ mod tests {
             Err(HeapFreeError::AlreadyFree)
         );
     }
+
+    #[test]
+    fn mixed_layout_churn_preserves_alignment_and_live_ranges() {
+        const LIVE_SLOTS: usize = 64;
+        let layouts = [
+            Layout::from_size_align(1, 1).unwrap(),
+            Layout::from_size_align(15, 8).unwrap(),
+            Layout::from_size_align(17, 16).unwrap(),
+            Layout::from_size_align(33, 32).unwrap(),
+            Layout::from_size_align(129, 64).unwrap(),
+            Layout::from_size_align(1024, 1024).unwrap(),
+            Layout::from_size_align(2048, 2048).unwrap(),
+            Layout::from_size_align(2049, 1).unwrap(),
+            Layout::from_size_align(4097, 4096).unwrap(),
+            Layout::from_size_align(9000, 8192).unwrap(),
+            Layout::from_size_align(65_536, 4096).unwrap(),
+        ];
+
+        fn allocation_span(layout: Layout) -> usize {
+            let required = layout.size().max(layout.align()).max(1);
+            if required <= SLAB_CLASSES[SLAB_CLASSES.len() - 1]
+                && layout.align() <= SLAB_CLASSES[SLAB_CLASSES.len() - 1]
+            {
+                SLAB_CLASSES
+                    .iter()
+                    .copied()
+                    .find(|class| *class >= required)
+                    .unwrap()
+            } else {
+                layout.size().max(1).div_ceil(HEAP_PAGE_SIZE) * HEAP_PAGE_SIZE
+            }
+        }
+
+        let mut allocator = HeapAllocator::new();
+        let mut live: [Option<(usize, Layout, usize)>; LIVE_SLOTS] = [None; LIVE_SLOTS];
+        let mut layout_index = 0;
+        for iteration in 0..4096 {
+            let slot_index = iteration % LIVE_SLOTS;
+            if let Some((offset, layout, _)) = live[slot_index].take() {
+                allocator.deallocate(offset, layout).unwrap();
+                continue;
+            }
+
+            let layout = layouts[layout_index % layouts.len()];
+            layout_index += 1;
+            let Some(offset) = allocator.allocate(layout) else {
+                continue;
+            };
+            assert_eq!(offset % layout.align(), 0);
+            let span = allocation_span(layout);
+            for (other_offset, _, other_span) in live.iter().flatten() {
+                assert!(
+                    offset + span <= *other_offset || *other_offset + other_span <= offset,
+                    "live allocation ranges overlap"
+                );
+            }
+            live[slot_index] = Some((offset, layout, span));
+        }
+
+        for allocation in live.into_iter().flatten() {
+            allocator.deallocate(allocation.0, allocation.1).unwrap();
+        }
+        let whole_heap = Layout::from_size_align(HEAP_SIZE, HEAP_PAGE_SIZE).unwrap();
+        let offset = allocator.allocate(whole_heap).unwrap();
+        assert_eq!(offset, 0);
+    }
 }

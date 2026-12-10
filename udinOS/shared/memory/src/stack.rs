@@ -7,8 +7,14 @@ const UNOWNED_CPU: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StackSlotToken {
-    pub slot: usize,
-    generation: u32,
+    slot: usize,
+    generation: u64,
+}
+
+impl StackSlotToken {
+    pub const fn slot(&self) -> usize {
+        self.slot
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,6 +22,8 @@ pub enum StackSlotError {
     InvalidSlot,
     CapacityExceeded,
     AlreadyInUse,
+    AlreadyAllocated,
+    GenerationExhausted,
     StaleHandle,
     AlreadyReleased,
     InvalidPageCount,
@@ -26,23 +34,27 @@ pub enum StackSlotError {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StackBacking {
-    pub token: StackSlotToken,
-    pub frames: [u64; MAX_GUARDED_STACK_PAGES],
-    pub page_count: usize,
+    token: StackSlotToken,
+    frames: [u64; MAX_GUARDED_STACK_PAGES],
+    page_count: usize,
 }
 
 pub struct StackSlotAllocator {
     active: [bool; STACK_SLOT_CAPACITY],
-    generations: [u32; STACK_SLOT_CAPACITY],
+    allocation_started: [bool; STACK_SLOT_CAPACITY],
+    generations: [u64; STACK_SLOT_CAPACITY],
     owners: [u32; STACK_SLOT_CAPACITY],
+    provisional_owners: [bool; STACK_SLOT_CAPACITY],
 }
 
 impl StackSlotAllocator {
     pub const fn new() -> Self {
         Self {
             active: [false; STACK_SLOT_CAPACITY],
+            allocation_started: [false; STACK_SLOT_CAPACITY],
             generations: [0; STACK_SLOT_CAPACITY],
             owners: [UNOWNED_CPU; STACK_SLOT_CAPACITY],
+            provisional_owners: [false; STACK_SLOT_CAPACITY],
         }
     }
 
@@ -76,24 +88,33 @@ impl StackSlotAllocator {
                 .enumerate()
                 .position(|(slot, active)| {
                     !active
+                        && self.generations[slot] < u64::MAX
                         && cpu.map_or(true, |cpu| {
                             self.owners[slot] == UNOWNED_CPU || self.owners[slot] == cpu
                         })
                 })
                 .ok_or(StackSlotError::CapacityExceeded)?
         };
+        let generation = self.generations[slot]
+            .checked_add(1)
+            .ok_or(StackSlotError::GenerationExhausted)?;
+        let newly_owned = cpu.is_some_and(|_| self.owners[slot] == UNOWNED_CPU);
         if let Some(cpu) = cpu {
             self.owners[slot] = cpu;
         }
-        let generation = self.generations[slot].wrapping_add(1).max(1);
+        self.provisional_owners[slot] = newly_owned;
         self.generations[slot] = generation;
         self.active[slot] = true;
+        self.allocation_started[slot] = false;
         Ok(StackSlotToken { slot, generation })
     }
 
     pub fn cancel(&mut self, token: StackSlotToken) -> Result<(), StackSlotError> {
         self.validate_active(token)?;
-        self.active[token.slot] = false;
+        if self.allocation_started[token.slot] {
+            return Err(StackSlotError::AlreadyAllocated);
+        }
+        self.deactivate_unmapped_reservation(token.slot);
         Ok(())
     }
 
@@ -107,8 +128,9 @@ impl StackSlotAllocator {
         mut free_unmapped: impl FnMut(u64) -> Result<(), E>,
     ) -> Result<StackBacking, StackSlotError> {
         self.validate_active(token)?;
+        self.allocation_started[token.slot] = true;
         if page_count == 0 || page_count > MAX_GUARDED_STACK_PAGES {
-            self.active[token.slot] = false;
+            self.deactivate_unmapped_reservation(token.slot);
             return Err(StackSlotError::InvalidPageCount);
         }
 
@@ -119,7 +141,7 @@ impl StackSlotAllocator {
                 if !rollback_mapped(mapped, &frames, &mut cleanup_mapped) {
                     return Err(StackSlotError::RollbackFailed);
                 }
-                self.active[token.slot] = false;
+                self.deactivate_unmapped_reservation(token.slot);
                 return Err(StackSlotError::FrameOutOfMemory);
             };
             if map_frame(mapped, frame).is_err() {
@@ -128,13 +150,14 @@ impl StackSlotAllocator {
                 if !failed_frame_freed || !previous_mappings_freed {
                     return Err(StackSlotError::RollbackFailed);
                 }
-                self.active[token.slot] = false;
+                self.deactivate_unmapped_reservation(token.slot);
                 return Err(StackSlotError::MappingFailed);
             }
             frames[mapped] = frame;
             mapped += 1;
         }
 
+        self.provisional_owners[token.slot] = false;
         Ok(StackBacking {
             token,
             frames,
@@ -175,6 +198,15 @@ impl StackSlotAllocator {
             return Err(StackSlotError::StaleHandle);
         }
         Ok(())
+    }
+
+    fn deactivate_unmapped_reservation(&mut self, slot: usize) {
+        self.active[slot] = false;
+        self.allocation_started[slot] = false;
+        if self.provisional_owners[slot] {
+            self.owners[slot] = UNOWNED_CPU;
+            self.provisional_owners[slot] = false;
+        }
     }
 }
 
@@ -254,6 +286,10 @@ mod tests {
                 |_| Ok::<_, ()>(()),
             )
             .unwrap();
+        assert_eq!(
+            allocator.cancel(backing.token),
+            Err(StackSlotError::AlreadyAllocated)
+        );
         allocator
             .release(backing, |_, _| Ok::<_, ()>(()), || Ok::<_, ()>(()))
             .unwrap();
@@ -275,7 +311,7 @@ mod tests {
         let (result, frames, mappings) = simulated_stack(&mut allocator, 2, None);
         assert_eq!(result, Err(StackSlotError::FrameOutOfMemory));
         assert_eq!((frames, mappings), (0, 0));
-        assert_eq!(allocator.reserve(Some(0)).unwrap().slot, 0);
+        assert_eq!(allocator.reserve(Some(0)).unwrap().slot(), 0);
     }
 
     #[test]
@@ -298,20 +334,181 @@ mod tests {
         for token in tokens {
             allocator.cancel(token).unwrap();
         }
-        assert_eq!(allocator.reserve(None).unwrap().slot, 0);
+        assert_eq!(allocator.reserve(None).unwrap().slot(), 0);
     }
 
     #[test]
-    fn keeps_reused_dynamic_slots_bound_to_their_cpu() {
+    fn keeps_successfully_used_dynamic_slots_bound_to_their_cpu() {
         let mut allocator = StackSlotAllocator::new();
         let first = allocator.reserve_for_cpu(2).unwrap();
-        allocator.cancel(first).unwrap();
+        let backing = allocator
+            .allocate_pages(
+                first,
+                1,
+                || Some(0x1000),
+                |_, _| Ok::<_, ()>(()),
+                |_, _| Ok::<_, ()>(()),
+                |_| Ok::<_, ()>(()),
+            )
+            .unwrap();
+        allocator
+            .release(backing, |_, _| Ok::<_, ()>(()), || Ok::<_, ()>(()))
+            .unwrap();
 
         let other_cpu = allocator.reserve_for_cpu(3).unwrap();
-        assert_ne!(other_cpu.slot, first.slot);
-        allocator.cancel(other_cpu).unwrap();
+        assert_ne!(other_cpu.slot(), first.slot());
 
         let same_cpu = allocator.reserve_for_cpu(2).unwrap();
-        assert_eq!(same_cpu.slot, first.slot);
+        assert_eq!(same_cpu.slot(), first.slot());
+    }
+
+    #[test]
+    fn failed_dynamic_reservations_do_not_pin_empty_slots() {
+        let mut allocator = StackSlotAllocator::new();
+        let cancelled = allocator.reserve_for_cpu(2).unwrap();
+        allocator.cancel(cancelled).unwrap();
+        let other_cpu = allocator.reserve_for_cpu(3).unwrap();
+        assert_eq!(other_cpu.slot(), cancelled.slot());
+
+        for fail_mapping in [false, true] {
+            let mut allocator = StackSlotAllocator::new();
+            let token = allocator.reserve_for_cpu(2).unwrap();
+            let result = allocator.allocate_pages(
+                token,
+                1,
+                || fail_mapping.then_some(0x1000),
+                |_, _| Err::<(), _>(()),
+                |_, _| Ok::<_, ()>(()),
+                |_| Ok::<_, ()>(()),
+            );
+            assert_eq!(
+                result,
+                Err(if fail_mapping {
+                    StackSlotError::MappingFailed
+                } else {
+                    StackSlotError::FrameOutOfMemory
+                })
+            );
+            let reassigned = allocator.reserve_for_cpu(3).unwrap();
+            assert_eq!(reassigned.slot(), token.slot());
+        }
+    }
+
+    #[test]
+    fn rollback_failure_keeps_dynamic_slot_reserved() {
+        let mut allocator = StackSlotAllocator::new();
+        let token = allocator.reserve_for_cpu(2).unwrap();
+        let allocated_frames = Cell::new(0);
+        let result = allocator.allocate_pages(
+            token,
+            2,
+            || {
+                if allocated_frames.get() == 1 {
+                    None
+                } else {
+                    allocated_frames.set(1);
+                    Some(0x1000)
+                }
+            },
+            |_, _| Ok::<_, ()>(()),
+            |_, _| Err(()),
+            |_| Ok::<_, ()>(()),
+        );
+        assert_eq!(result, Err(StackSlotError::RollbackFailed));
+        assert_eq!(
+            allocator.cancel(token),
+            Err(StackSlotError::AlreadyAllocated)
+        );
+        let other_cpu = allocator.reserve_for_cpu(3).unwrap();
+        assert_ne!(other_cpu.slot(), token.slot());
+    }
+
+    #[test]
+    fn failed_page_cleanup_keeps_releasing_slot_reserved() {
+        let mut allocator = StackSlotAllocator::new();
+        let token = allocator.reserve_for_cpu(2).unwrap();
+        let backing = allocator
+            .allocate_pages(
+                token,
+                2,
+                || Some(0x1000),
+                |_, _| Ok::<_, ()>(()),
+                |_, _| Ok::<_, ()>(()),
+                |_| Ok::<_, ()>(()),
+            )
+            .unwrap();
+        let cleaned_pages = Cell::new(0);
+        let result = allocator.release(
+            backing,
+            |index, _| {
+                if index == 0 {
+                    Err(())
+                } else {
+                    cleaned_pages.set(cleaned_pages.get() + 1);
+                    Ok(())
+                }
+            },
+            || Ok::<_, ()>(()),
+        );
+        assert_eq!(result, Err(StackSlotError::RollbackFailed));
+        assert_eq!(cleaned_pages.get(), 1);
+        assert_eq!(
+            allocator.reserve(Some(token.slot())),
+            Err(StackSlotError::AlreadyInUse)
+        );
+        assert_eq!(
+            allocator.cancel(token),
+            Err(StackSlotError::AlreadyAllocated)
+        );
+    }
+
+    #[test]
+    fn failed_guard_release_keeps_stack_slot_reserved() {
+        let mut allocator = StackSlotAllocator::new();
+        let token = allocator.reserve_for_cpu(2).unwrap();
+        let backing = allocator
+            .allocate_pages(
+                token,
+                1,
+                || Some(0x1000),
+                |_, _| Ok::<_, ()>(()),
+                |_, _| Ok::<_, ()>(()),
+                |_| Ok::<_, ()>(()),
+            )
+            .unwrap();
+        let cleaned_pages = Cell::new(0);
+        let result = allocator.release(
+            backing,
+            |_, _| {
+                cleaned_pages.set(cleaned_pages.get() + 1);
+                Ok::<_, ()>(())
+            },
+            || Err(()),
+        );
+        assert_eq!(result, Err(StackSlotError::RollbackFailed));
+        assert_eq!(cleaned_pages.get(), 1);
+        assert_eq!(
+            allocator.reserve(Some(token.slot())),
+            Err(StackSlotError::AlreadyInUse)
+        );
+        assert_eq!(
+            allocator.cancel(token),
+            Err(StackSlotError::AlreadyAllocated)
+        );
+    }
+
+    #[test]
+    fn exhausted_generation_never_wraps_or_pins_slot() {
+        let mut allocator = StackSlotAllocator::new();
+        allocator.generations[0] = u64::MAX;
+        assert_eq!(
+            allocator.reserve(Some(0)),
+            Err(StackSlotError::GenerationExhausted)
+        );
+        assert_eq!(allocator.owners[0], UNOWNED_CPU);
+        assert!(!allocator.active[0]);
+
+        let next = allocator.reserve_for_cpu(3).unwrap();
+        assert_eq!(next.slot(), 1);
     }
 }

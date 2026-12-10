@@ -415,6 +415,15 @@ def run_profile(name, image, ovmf_code, ovmf_vars):
                         timeout=10,
                     )
                     serial.wait_for("SMP memory allocator stress:", timeout=10)
+                    serial.wait_for(
+                        "SMP VMM mutation gate: stack changes require KStack lock; unguarded changes rejected",
+                        timeout=5,
+                    )
+                    serial.wait_for(
+                        f"SMP lock contention: {expected_processors} CPUs passed blocked lock acquisition; "
+                        f"counter {expected_processors}: PASS",
+                        timeout=5,
+                    )
                     stress_match = re.search(
                         rb"SMP memory allocator stress: ([0-9]+) APs passed "
                         rb"([0-9]+) concurrent Box/Vec/KernelStack cycles",

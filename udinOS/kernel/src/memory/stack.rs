@@ -87,7 +87,7 @@ unsafe fn allocate_from_arena(
         }
     };
     let token = token.map_err(stack_slot_error)?;
-    let Some(slot_offset) = (token.slot as u64).checked_mul(STACK_SLOT_SIZE) else {
+    let Some(slot_offset) = (token.slot() as u64).checked_mul(STACK_SLOT_SIZE) else {
         slots.cancel(token).map_err(stack_slot_error)?;
         return Err("guarded stack slot address overflow");
     };
@@ -281,6 +281,8 @@ fn stack_slot_error(error: StackSlotError) -> &'static str {
         StackSlotError::InvalidSlot => "invalid guarded stack slot",
         StackSlotError::CapacityExceeded => "guarded stack arena is full",
         StackSlotError::AlreadyInUse => "guarded stack slot is already allocated",
+        StackSlotError::AlreadyAllocated => "guarded stack allocation already started",
+        StackSlotError::GenerationExhausted => "guarded stack token generation exhausted",
         StackSlotError::StaleHandle => "guarded stack handle is stale",
         StackSlotError::AlreadyReleased => "guarded stack was already released",
         StackSlotError::InvalidPageCount => "invalid guarded stack page count",
