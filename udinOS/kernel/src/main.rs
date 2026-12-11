@@ -18,11 +18,14 @@ const TTY_LINE_BYTES: usize = 128;
 const TTY_QUEUE_LINES: usize = 8;
 
 mod arch;
+mod elf;
 mod framebuffer;
 pub(crate) mod memory;
+mod scheduler;
 mod serial;
 mod shell;
 mod sync;
+mod syscall;
 mod time;
 
 #[no_mangle]
@@ -128,6 +131,13 @@ fn kmain(boot_info: *const UdinBootInfo) -> ! {
         false
     };
     arch::init_interrupts(info.rsdp_address, memory_status.nx_enabled);
+    if let Err(reason) = syscall::initialize() {
+        serial::write_raw("Udin OS (Rust): syscall initialization failed: ");
+        serial::write_raw(reason);
+        serial::write_raw("\n");
+        halt();
+    }
+    serial::write_raw("UdinSys ABI v1: SYSCALL MSRs configured\n");
     // SAFETY: PMM/VMM and interrupt routing are initialized, APs remain parked,
     // and interrupts are still disabled while the heap reserves its backing.
     if unsafe { memory::heap::initialize(memory_status.nx_enabled) }.is_err() {
@@ -171,6 +181,12 @@ fn kmain(boot_info: *const UdinBootInfo) -> ! {
         }
     };
     let stack_top = stack.top;
+    if let Err(reason) = scheduler::initialize_idle(stack) {
+        serial::write_raw("Udin OS (Rust): scheduler idle-thread setup failed: ");
+        serial::write_raw(reason);
+        serial::write_raw("\n");
+        halt();
+    }
     // SAFETY: Interrupts remain disabled and PMM access is still single-core.
     memory_status.available_pages = unsafe { memory::available_pages() };
 
@@ -453,6 +469,7 @@ fn idle(mut framebuffer_console_ready: bool) -> ! {
     let mut self_ipi_probe_reported = false;
     let mut self_ipi_probe_deadline = 0;
     let mut smp_start_reported = false;
+    let mut scheduler_probe_reported = false;
     loop {
         // SAFETY: CLI prevents interrupt handlers from interleaving serial output.
         unsafe {
@@ -466,6 +483,58 @@ fn idle(mut framebuffer_console_ready: bool) -> ! {
                 serial::write_raw(reason);
                 serial::write_raw("\n");
             }
+        }
+        if smp_start_reported && !scheduler_probe_reported {
+            scheduler_probe_reported = true;
+            if let Err(reason) = scheduler::run_boot_probe() {
+                serial::write_raw("Udin OS (Rust): cooperative scheduler probe failed: ");
+                serial::write_raw(reason);
+                serial::write_raw("\n");
+                halt();
+            }
+            serial::write_raw(
+                "Cooperative scheduler BSP: 3 kernel threads yielded, exited, and were reaped; registers/stacks/heap verified\n",
+            );
+            if let Err(reason) = scheduler::run_preemptive_boot_probe() {
+                serial::write_raw("Udin OS (Rust): preemptive scheduler probe failed: ");
+                serial::write_raw(reason);
+                serial::write_raw("\n");
+                halt();
+            }
+            serial::write_raw(
+                "Preemptive scheduler BSP: CPU-bound threads shared timer slices; sleep/wait queues passed; resources reaped\n",
+            );
+            if let Err(reason) = scheduler::run_process_boot_probe() {
+                serial::write_raw("Udin OS (Rust): process lifecycle probe failed: ");
+                serial::write_raw(reason);
+                serial::write_raw("\n");
+                halt();
+            }
+            if let Err(reason) = scheduler::run_user_boot_probe() {
+                serial::write_raw("Udin OS (Rust): Ring 3 syscall probe failed: ");
+                serial::write_raw(reason);
+                serial::write_raw("\n");
+                halt();
+            }
+            serial::write_raw(
+                "Ring 3 ELF64 v1: valid load, user write, fault isolation, and teardown verified\n",
+            );
+            serial::write_raw(
+                "Ring 3 mmap/munmap: anonymous RW mapping, post-unmap fault, and teardown verified\n",
+            );
+            serial::write_raw(
+                "Ring 3 pipe/waitpid: cross-process IPC and process synchronization verified\n",
+            );
+            serial::write_raw("User stack NX: ");
+            serial::write_raw(if memory::paging::nx_enabled() {
+                "enforced"
+            } else {
+                "unsupported by CPU"
+            });
+            serial::write_raw("\n");
+            serial::write_raw(
+                "Process lifecycle BSP: repeated spawn/preempt/sleep/panic-exit/join cycles reaped all resources\n",
+            );
         }
         if !self_ipi_probe_queued && !self_ipi_probe_reported {
             match arch::queue_self_ipi_probe() {
@@ -562,5 +631,11 @@ fn idle(mut framebuffer_console_ready: bool) -> ! {
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     let _ = writeln!(serial::writer(), "PANIC: {}", info);
+    let _ = writeln!(serial::writer(), "PANIC MESSAGE: {}", info.message());
+    if let Err(reason) = scheduler::abort_panicking_thread() {
+        serial::write_raw("Udin OS (Rust): panic is not recoverable in this context: ");
+        serial::write_raw(reason);
+        serial::write_raw("\n");
+    }
     halt()
 }

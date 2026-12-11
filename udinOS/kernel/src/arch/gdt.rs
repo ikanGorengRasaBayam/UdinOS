@@ -307,6 +307,35 @@ pub(super) unsafe fn restore_boot_stack_tops() {
     unsafe { write_stack_tops(boot_stack_tops()) };
 }
 
+/// Updates the RSP0 value for the calling CPU's TSS.
+///
+/// # Safety
+/// The caller must run on the identified CPU with interrupts disabled, and the
+/// stack top must remain mapped and writable while the TSS references it.
+pub(super) unsafe fn set_current_rsp0(logical_id: usize, stack_top: u64) -> bool {
+    if stack_top == 0 || stack_top & 0xf != 0 {
+        return false;
+    }
+    let tss = if logical_id == 0 {
+        core::ptr::addr_of_mut!(TSS)
+    } else if logical_id < super::MAX_SUPPORTED_CPUS {
+        // SAFETY: The index is bounded and each AP owns its dedicated TSS slot.
+        unsafe {
+            core::ptr::addr_of_mut!(AP_TSS)
+                .cast::<Tss>()
+                .add(logical_id)
+        }
+    } else {
+        return false;
+    };
+
+    // SAFETY: The caller guarantees exclusive access to this CPU's active TSS.
+    unsafe {
+        core::ptr::addr_of_mut!((*tss).rsp0).write_unaligned(stack_top);
+        core::ptr::addr_of!((*tss).rsp0).read_unaligned() == stack_top
+    }
+}
+
 fn boot_stack_tops() -> [u64; 6] {
     [
         core::ptr::addr_of_mut!(RING0_STACK) as u64 + core::mem::size_of::<ExceptionStack>() as u64,

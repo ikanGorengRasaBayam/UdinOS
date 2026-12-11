@@ -19,6 +19,7 @@ const LAPIC_TIMER_CURRENT_COUNT: u64 = 0x390;
 const LAPIC_ICR_LOW: u64 = 0x300;
 const LAPIC_ICR_HIGH: u64 = 0x310;
 const LAPIC_ICR_DELIVERY_PENDING: u32 = 1 << 12;
+const ICR_DELIVERY_POLL_LIMIT: usize = 100_000;
 const APIC_DELIVERY_INIT: u32 = 5 << 8;
 const APIC_DELIVERY_STARTUP: u32 = 6 << 8;
 const APIC_LEVEL_ASSERT: u32 = 1 << 14;
@@ -45,7 +46,6 @@ const LAPIC_TIMER_PERIODIC: u32 = 1 << 17;
 const MAX_IOAPICS: usize = 8;
 const MAX_PROCESSORS: usize = 256;
 const MAX_LOCAL_NMIS: usize = 32;
-const ICR_DELIVERY_POLL_LIMIT: usize = 100_000;
 const MAX_ACPI_TABLE_SIZE: usize = 1024 * 1024;
 const HHDM_PHYSICAL_LIMIT: u64 = 1 << 39;
 const CALIBRATION_INTERVALS: u32 = 100;
@@ -546,7 +546,17 @@ pub(super) fn send_init_deassert(apic_id: u8) -> Result<(), &'static str> {
 }
 
 pub(super) fn send_startup(apic_id: u8, vector: u8) -> Result<(), &'static str> {
-    send_ipi(apic_id, APIC_DELIVERY_STARTUP | u32::from(vector))
+    let base = LAPIC_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return Err("local APIC is not initialized");
+    }
+    lapic_write(base, LAPIC_ICR_HIGH, u32::from(apic_id) << 24);
+    lapic_write(
+        base,
+        LAPIC_ICR_LOW,
+        APIC_DELIVERY_STARTUP | u32::from(vector),
+    );
+    Ok(())
 }
 
 pub(super) fn send_fixed_ipi(apic_id: u8, vector: u8) -> Result<(), &'static str> {

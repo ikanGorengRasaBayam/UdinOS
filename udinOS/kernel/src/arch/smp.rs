@@ -17,6 +17,11 @@ const AP_STACK_PAGE_COUNT: usize = crate::memory::stack::TSS_STACK_PAGE_COUNT;
 const PAGE_SIZE: u64 = 4096;
 const SIPI_LIMIT: u64 = 1 << 20;
 const ROOT_LIMIT: u64 = 1 << 32;
+const PIT_CHANNEL_2_COMMAND: u16 = 0x43;
+const PIT_CHANNEL_2_DATA: u16 = 0x42;
+const PIT_SPEAKER_PORT: u16 = 0x61;
+const PIT_INPUT_HZ: u64 = 1_193_182;
+const PIT_DELAY_POLL_LIMIT: usize = 100_000_000;
 const AP_STATE_OFFLINE: u32 = 0;
 const AP_STATE_STARTING: u32 = 1;
 const AP_STATE_ONLINE: u32 = 2;
@@ -88,7 +93,11 @@ ap_trampoline_start:
     movzx esi, ax
     shl esi, 4
     mov ebx, esi
+    xor ax, ax
+    mov es, ax
+    mov ss, ax
     mov si, offset AP_TRAMPOLINE_GDTR_OFFSET
+    .byte 0x66
     lgdt [si]
     mov eax, cr0
     or eax, 1
@@ -173,7 +182,8 @@ ap_trampoline_gdt:
 ap_trampoline_code32_descriptor:
     .quad 0x00cf9a000000ffff
     .quad 0x00cf92000000ffff
-    .quad 0x00af9a000000ffff
+    # Pre-set Accessed: the trampoline is read-only once CR0.WP is enabled.
+    .quad 0x00af9b000000ffff
 ap_trampoline_gdt_end:
 ap_trampoline_gdtr:
     .word ap_trampoline_gdt_end - ap_trampoline_gdt - 1
@@ -338,7 +348,7 @@ pub(super) fn prepare_trampoline() -> Result<(), &'static str> {
     }
 
     // SAFETY: The copied root is retained and no AP can access page tables yet.
-    let root = match unsafe { crate::memory::paging::clone_active_root_below_4g() } {
+    let root = match unsafe { crate::memory::paging::active_root_below_4g() } {
         Ok(root) => root,
         Err(_) => {
             if !rollback_mapped_trampoline(trampoline_physical) {
@@ -519,27 +529,39 @@ pub(super) fn start_and_verify() -> Result<usize, &'static str> {
             return Err("AP INIT assertion failed");
         }
         crate::serial::write_raw("SMP AP startup: INIT asserted\n");
-        wait_for_next_pit_tick();
+        if !pit_channel_2_delay_us(10_000) {
+            SMP_STATE.store(SMP_INCOMPLETE, Ordering::Release);
+            return Err("PIT channel 2 timed out during INIT assertion delay");
+        }
+        crate::serial::write_raw("SMP AP startup: INIT delay complete\n");
         if apic::send_init_deassert(apic_id).is_err() {
             SMP_STATE.store(SMP_INCOMPLETE, Ordering::Release);
             return Err("AP INIT deassertion failed");
         }
         crate::serial::write_raw("SMP AP startup: INIT deasserted\n");
-        wait_for_next_pit_tick();
+        if !pit_channel_2_delay_us(200) {
+            SMP_STATE.store(SMP_INCOMPLETE, Ordering::Release);
+            return Err("PIT channel 2 timed out during post-INIT delay");
+        }
+        crate::serial::write_raw("SMP AP startup: post-INIT delay complete\n");
         if apic::send_startup(apic_id, vector).is_err() {
             SMP_STATE.store(SMP_INCOMPLETE, Ordering::Release);
             return Err("first AP SIPI failed");
         }
         crate::serial::write_raw("SMP AP startup: SIPI sent\n");
+        if !pit_channel_2_delay_us(200) {
+            SMP_STATE.store(SMP_INCOMPLETE, Ordering::Release);
+            return Err("PIT channel 2 timed out between SIPIs");
+        }
+        if apic::send_startup(apic_id, vector).is_err() {
+            SMP_STATE.store(SMP_INCOMPLETE, Ordering::Release);
+            return Err("second AP SIPI failed");
+        }
 
         if !wait_for_ap_state(logical_id, 2) {
             if AP_STATES[logical_id].load(Ordering::Acquire) == AP_STATE_FAILED {
                 SMP_STATE.store(SMP_INCOMPLETE, Ordering::Release);
                 return Err("AP reported an initialization failure");
-            }
-            if apic::send_startup(apic_id, vector).is_err() {
-                SMP_STATE.store(SMP_INCOMPLETE, Ordering::Release);
-                return Err("second AP SIPI failed");
             }
             if !wait_for_ap_state(logical_id, AP_STARTUP_TIMEOUT_TICKS) {
                 SMP_STATE.store(SMP_INCOMPLETE, Ordering::Release);
@@ -554,6 +576,11 @@ pub(super) fn start_and_verify() -> Result<usize, &'static str> {
             return Err("AP online state or APIC identity verification failed");
         }
         crate::serial::write_raw("SMP AP startup: AP online\n");
+        if !wait_for_ipi_count(0, logical_id as u32, AP_STARTUP_TIMEOUT_TICKS) {
+            SMP_STATE.store(SMP_INCOMPLETE, Ordering::Release);
+            return Err("AP-to-BSP IPI acknowledgement timed out");
+        }
+        crate::serial::write_raw("SMP AP startup: AP-to-BSP IPI acknowledged\n");
     }
 
     if !wait_for_ipi_count(0, ap_count as u32, AP_STARTUP_TIMEOUT_TICKS) {
@@ -773,11 +800,61 @@ fn wait_for_ipi_count(logical_id: usize, expected: u32, timeout_ticks: u64) -> b
     }
 }
 
-fn wait_for_next_pit_tick() {
-    let initial_tick = crate::time::monotonic_snapshot().pit_ticks;
-    while crate::time::monotonic_snapshot().pit_ticks == initial_tick {
-        enable_interrupts_and_halt();
+fn pit_channel_2_delay_us(microseconds: u64) -> bool {
+    let Some(count) = microseconds
+        .checked_mul(PIT_INPUT_HZ)
+        .and_then(|ticks| ticks.checked_add(999_999))
+        .map(|ticks| ticks / 1_000_000)
+        .filter(|count| (1..=u64::from(u16::MAX)).contains(count))
+    else {
+        return false;
+    };
+
+    let original_speaker = unsafe { inb(PIT_SPEAKER_PORT) };
+    unsafe {
+        outb(PIT_SPEAKER_PORT, original_speaker & !1);
+        outb(PIT_CHANNEL_2_COMMAND, 0xb0);
+        outb(PIT_CHANNEL_2_DATA, count as u8);
+        outb(PIT_CHANNEL_2_DATA, (count >> 8) as u8);
+        outb(PIT_SPEAKER_PORT, (original_speaker | 1) & !2);
     }
+
+    let mut elapsed = false;
+    for _ in 0..PIT_DELAY_POLL_LIMIT {
+        if unsafe { inb(PIT_SPEAKER_PORT) } & (1 << 5) != 0 {
+            elapsed = true;
+            break;
+        }
+        spin_loop();
+    }
+    unsafe { outb(PIT_SPEAKER_PORT, original_speaker) };
+    elapsed
+}
+
+unsafe fn outb(port: u16, value: u8) {
+    // SAFETY: The caller uses the fixed legacy PIT and speaker-control ports.
+    unsafe {
+        core::arch::asm!(
+            "out dx, al",
+            in("dx") port,
+            in("al") value,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+}
+
+unsafe fn inb(port: u16) -> u8 {
+    let value: u8;
+    // SAFETY: The caller reads the fixed PIT speaker-control port.
+    unsafe {
+        core::arch::asm!(
+            "in al, dx",
+            in("dx") port,
+            out("al") value,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    value
 }
 
 fn enable_interrupts_and_halt() {

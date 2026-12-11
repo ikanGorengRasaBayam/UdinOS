@@ -108,6 +108,10 @@ pub(crate) unsafe fn initialize(nx_enabled: bool) -> Result<(), &'static str> {
     Ok(())
 }
 
+pub(crate) fn active_allocations() -> usize {
+    ALLOCATOR.lock().active_allocations()
+}
+
 fn verify_alloc_crate() -> bool {
     let boxed = Box::new(0x5544_494e_4f53u64);
     let mut values = Vec::with_capacity(4);

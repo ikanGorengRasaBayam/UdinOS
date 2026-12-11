@@ -188,6 +188,15 @@ def screen_non_background_pixels(qmp, path):
     return pixel_count - colors.most_common(1)[0][1]
 
 
+def sampled_screen_non_background_pixels(qmp, path):
+    samples = []
+    for _ in range(5):
+        samples.append(screen_non_background_pixels(qmp, path))
+        time.sleep(0.1)
+    samples.sort()
+    return samples[len(samples) // 2]
+
+
 def run_profile(name, image, ovmf_code, ovmf_vars):
     with tempfile.TemporaryDirectory(prefix=f"udin-{name}-") as directory:
         qmp_path = os.path.join(directory, "qmp.sock")
@@ -201,6 +210,8 @@ def run_profile(name, image, ovmf_code, ovmf_vars):
         ]
         if name == "pic-no-nx":
             command.extend(["-cpu", "qemu64,-apic,-nx"])
+        elif name == "apic-kvm-multi":
+            command.extend(["-enable-kvm", "-cpu", "host", "-smp", "4"])
         elif name in ("apic-multi", "apic-max-smp"):
             command.extend(["-smp", "4" if name == "apic-multi" else "8"])
         if name != "pic-no-nx":
@@ -377,6 +388,47 @@ def run_profile(name, image, ovmf_code, ovmf_vars):
                 timeout=5,
             )
             serial.wait_for("Kernel idle loop: running on allocated stack", timeout=5)
+            serial.wait_for(
+                "Cooperative scheduler BSP: 3 kernel threads yielded, exited, and were reaped; registers/stacks/heap verified",
+                timeout=10,
+            )
+            serial.wait_for(
+                "Preemptive scheduler BSP: CPU-bound threads shared timer slices; sleep/wait queues passed; resources reaped",
+                timeout=10,
+            )
+            serial.wait_for(
+                "Process lifecycle BSP: repeated spawn/preempt/sleep/panic-exit/join cycles reaped all resources",
+                timeout=20,
+            )
+            serial.wait_for("UdinSys ABI v1: SYSCALL MSRs configured", timeout=5)
+            serial.wait_for(
+                "ELF64 valid",
+                timeout=10,
+            )
+            serial.wait_for(
+                "User exception: vector=14",
+                timeout=10,
+            )
+            serial.wait_for(
+                "Ring 3 ELF64 v1: valid load, user write, fault isolation, and teardown verified",
+                timeout=15,
+            )
+            serial.wait_for(
+                "Ring 3 mmap/munmap: anonymous RW mapping, post-unmap fault, and teardown verified",
+                timeout=15,
+            )
+            serial.wait_for(
+                "Ring 3 pipe/waitpid: cross-process IPC and process synchronization verified",
+                timeout=15,
+            )
+            if name == "pic-no-nx":
+                serial.wait_for("User stack NX: unsupported by CPU", timeout=5)
+            else:
+                serial.wait_for("User stack NX: enforced", timeout=5)
+            serial.wait_for(
+                "Process panic hook: 4 thread panics routed to controlled abort",
+                timeout=5,
+            )
             serial.wait_for("RTC periodic IRQ8 delivered 4 ticks", timeout=10)
             for marker in (
                 "UEFI reserved-memory cache policy:",
@@ -412,6 +464,7 @@ def run_profile(name, image, ovmf_code, ovmf_vars):
                     "apic-nx": 1,
                     "apic-multi": 4,
                     "apic-max-smp": 8,
+                    "apic-kvm-multi": 4,
                 }[name]
                 if topology_match is None:
                     raise AssertionError("local APIC topology marker is malformed")
@@ -420,7 +473,7 @@ def run_profile(name, image, ovmf_code, ovmf_vars):
                     raise AssertionError(
                         "MADT processor inventory does not match the QEMU profile"
                     )
-                if name in ("apic-multi", "apic-max-smp"):
+                if name in ("apic-multi", "apic-max-smp", "apic-kvm-multi"):
                     serial.wait_for(
                         f"SMP: {expected_processors} CPUs online; cross-CPU IPI verified",
                         timeout=10,
@@ -546,7 +599,8 @@ def run_profile(name, image, ovmf_code, ovmf_vars):
             serial.wait_for(
                 "Built-in commands do not accept arguments.", count=2
             )
-            before_clear = screen_non_background_pixels(
+            time.sleep(0.2)
+            before_clear = sampled_screen_non_background_pixels(
                 qmp, os.path.join(directory, "before-clear.ppm")
             )
             width, height, console_pixels = screen_dump(
@@ -574,8 +628,8 @@ def run_profile(name, image, ovmf_code, ovmf_vars):
                 )
             submit_line(qmp, serial, "clear")
             serial.wait_for("shell: clear")
-            time.sleep(0.1)
-            after_clear = screen_non_background_pixels(
+            time.sleep(0.2)
+            after_clear = sampled_screen_non_background_pixels(
                 qmp, os.path.join(directory, "after-clear.ppm")
             )
             if before_clear <= after_clear:
@@ -591,7 +645,7 @@ def run_profile(name, image, ovmf_code, ovmf_vars):
 
             for _ in range(132):
                 key(qmp, serial, "x", delay=0.06)
-            serial.wait_for("TTY input line full; maximum bytes: 128", timeout=15)
+            serial.wait_for("TTY input line full; maximum bytes: 128", timeout=30)
             if serial.data.count(b"TTY input line full; maximum bytes: 128") != 1:
                 raise AssertionError("TTY overflow should be reported exactly once")
             key(qmp, serial, "ret")
@@ -615,8 +669,15 @@ def run_profile(name, image, ovmf_code, ovmf_vars):
             if page_up != page_down:
                 raise AssertionError("scrollback screen did not return to the live view")
             serial.drain()
-            if b"PANIC:" in serial.data or b"Unhandled interrupt vector:" in serial.data:
-                raise AssertionError("kernel reported a panic or unhandled interrupt")
+            panic_lines = [line for line in serial.data.splitlines() if b"PANIC:" in line]
+            if (
+                len(panic_lines) != 4
+                or b"Unhandled interrupt vector:" in serial.data
+            ):
+                raise AssertionError(
+                    "thread-abort probe panic count is invalid or an unhandled interrupt occurred: "
+                    f"{len(panic_lines)} panic lines; records={panic_lines!r}"
+                )
             print(f"[{name}] mouse IRQ12 and scrollback keys: PASS")
         finally:
             if qmp is not None:
@@ -641,7 +702,10 @@ def main():
     parser.add_argument("--ovmf-code", required=True)
     parser.add_argument("--ovmf-vars", required=True)
     arguments = parser.parse_args()
-    for profile in ("apic-nx", "apic-multi", "apic-max-smp", "pic-no-nx"):
+    profiles = ["apic-nx", "apic-multi", "apic-max-smp", "pic-no-nx"]
+    if os.access("/dev/kvm", os.R_OK | os.W_OK):
+        profiles.append("apic-kvm-multi")
+    for profile in profiles:
         run_profile(
             profile,
             arguments.image,

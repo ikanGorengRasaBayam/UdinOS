@@ -2,10 +2,10 @@
 // Copyright (c) 2026 Udin OS Contributors
 
 use crate::sync::{InterruptSpinLock, VMM_LOCK_RANK};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use udin_memory::{GuardPageError, GuardPageRegistry};
 
-const PAGE_SIZE: u64 = 4096;
+pub(super) const PAGE_SIZE: u64 = 4096;
 const ENTRY_COUNT: usize = 512;
 const GIGA_PAGE_SIZE: u64 = 1 << 30;
 const HHDM_BASE: u64 = 0xffff_8000_0000_0000;
@@ -39,6 +39,7 @@ static NX_ENABLED: AtomicBool = AtomicBool::new(false);
 static PAT_ENABLED: AtomicBool = AtomicBool::new(false);
 static HHDM_ACTIVE: AtomicBool = AtomicBool::new(false);
 static IDENTITY_MAP_ACTIVE: AtomicBool = AtomicBool::new(true);
+static KERNEL_ROOT: AtomicU64 = AtomicU64::new(0);
 static mut GUARD_PAGES: GuardPageRegistry = GuardPageRegistry::empty();
 static VMM_LOCK: InterruptSpinLock<()> = InterruptSpinLock::new_ranked((), VMM_LOCK_RANK);
 
@@ -80,6 +81,7 @@ pub struct PageFlags(u64);
 impl PageFlags {
     pub const READ_ONLY: Self = Self(0);
     pub const WRITABLE: Self = Self(PTE_WRITABLE);
+    pub const USER: Self = Self(PTE_USER);
     pub const NO_EXECUTE: Self = Self(PTE_NO_EXECUTE);
 
     pub const fn union(self, other: Self) -> Self {
@@ -134,6 +136,11 @@ pub enum PagingError {
     GuardPageMapped,
     GuardPageRegistry(GuardPageError),
     SmpMutationUnsupported,
+    KernelRootUnavailable,
+    UserFlagRequired,
+    InvalidUserMapping,
+    AddressSpaceActive,
+    UserMappingsRemain,
     VerificationFailed,
 }
 
@@ -154,6 +161,7 @@ pub fn initialize(entries: &[udin_ubp::MemoryMapEntry]) -> Result<bool, PagingEr
     verify_map_unmap(nx_enabled)?;
     verify_mapping_collision(nx_enabled)?;
     verify_guard_page()?;
+    KERNEL_ROOT.store(read_cr3() & ADDRESS_MASK, Ordering::Release);
     Ok(nx_enabled)
 }
 
@@ -618,31 +626,21 @@ pub(crate) unsafe fn map_ap_trampoline(physical_address: u64) -> Result<(), Pagi
     unsafe { map_page(physical_address, physical_address, PageFlags::READ_ONLY) }
 }
 
-/// Clones the active PML4 into a frame addressable by the 32-bit SIPI path.
+/// Returns the active PML4 frame addressable by the 32-bit SIPI path.
 ///
 /// # Safety
 /// The caller must keep interrupts disabled, ensure no other CPU can modify
 /// page tables, and retain the returned frame for the lifetime of APs.
-pub(crate) unsafe fn clone_active_root_below_4g() -> Result<u64, PagingError> {
+pub(crate) unsafe fn active_root_below_4g() -> Result<u64, PagingError> {
     let active_root = read_cr3() & ADDRESS_MASK;
-    let root_frame =
-        unsafe { super::allocate_frame_below(1u64 << 32) }.ok_or(PagingError::OutOfMemory)?;
-    let Some(source) = physical_to_virtual(active_root) else {
-        // SAFETY: The new root frame has not been exposed.
-        unsafe { super::free_frame(root_frame) }.map_err(|_| PagingError::AllocatorFailure)?;
+    if active_root >= 1u64 << 32 {
         return Err(PagingError::PhysicalAddressOutOfRange);
-    };
-    let Some(destination) = physical_to_virtual(root_frame) else {
-        // SAFETY: The new root frame has not been exposed.
-        unsafe { super::free_frame(root_frame) }.map_err(|_| PagingError::AllocatorFailure)?;
-        return Err(PagingError::PhysicalAddressOutOfRange);
-    };
-
-    // SAFETY: Both addresses are mapped HHDM aliases of distinct 4 KiB frames.
-    unsafe {
-        core::ptr::copy_nonoverlapping(source as *const u64, destination as *mut u64, ENTRY_COUNT);
     }
-    Ok(root_frame)
+    Ok(active_root)
+}
+
+pub(crate) fn active_root() -> u64 {
+    read_cr3() & ADDRESS_MASK
 }
 
 /// Removes the first 512 GiB identity mapping after the kernel has moved to
@@ -1350,10 +1348,18 @@ pub(crate) unsafe fn map_page(
     ensure_runtime_mapping_supported(virtual_address)?;
     let _vmm = VMM_LOCK.lock();
     // SAFETY: The lock serializes all page-table and PMM operations in this VMM path.
-    unsafe { map_page_locked(virtual_address, physical_address, flags) }
+    unsafe {
+        map_page_locked(
+            read_cr3() & ADDRESS_MASK,
+            virtual_address,
+            physical_address,
+            flags,
+        )
+    }
 }
 
 unsafe fn map_page_locked(
+    root: u64,
     virtual_address: u64,
     physical_address: u64,
     flags: PageFlags,
@@ -1366,7 +1372,6 @@ unsafe fn map_page_locked(
         return Err(PagingError::NoNxSupport);
     }
 
-    let root = read_cr3() & ADDRESS_MASK;
     let indices = page_table_indices(virtual_address);
     let missing_tables = count_missing_tables(root, indices)?;
     let mut allocated = [0u64; 3];
@@ -1393,13 +1398,17 @@ unsafe fn map_page_locked(
         let child_table = if entry & PTE_PRESENT == 0 {
             let frame = allocated[next_allocated];
             next_allocated += 1;
-            let parent_flags = PTE_PRESENT | PTE_WRITABLE | PTE_OWNED_TABLE;
+            let parent_flags =
+                PTE_PRESENT | PTE_WRITABLE | PTE_OWNED_TABLE | (flags.bits() & PTE_USER);
             write_entry(current_table, indices[level], frame | parent_flags);
             frame
         } else {
             let mut updated_entry = entry;
             if flags.bits() & PTE_WRITABLE != 0 {
                 updated_entry |= PTE_WRITABLE;
+            }
+            if flags.bits() & PTE_USER != 0 {
+                updated_entry |= PTE_USER;
             }
             if updated_entry != entry {
                 write_entry(current_table, indices[level], updated_entry);
@@ -1419,6 +1428,55 @@ unsafe fn map_page_locked(
     );
     invalidate_page(virtual_address);
     Ok(())
+}
+
+/// Creates a private PML4 with the supervisor-only higher-half mappings shared.
+///
+/// # Safety
+/// PMM/VMM must be initialized. The returned root is exclusively owned by the
+/// caller and must be released with `destroy_user_root` after it is inactive.
+pub(crate) unsafe fn create_user_root() -> Result<u64, PagingError> {
+    if crate::arch::logical_cpu_id() != Some(0) {
+        return Err(PagingError::SmpMutationUnsupported);
+    }
+    let kernel_root = KERNEL_ROOT.load(Ordering::Acquire);
+    if kernel_root == 0 {
+        return Err(PagingError::KernelRootUnavailable);
+    }
+
+    let _vmm = VMM_LOCK.lock();
+    // SAFETY: VMM -> PMM follows the global lock rank order.
+    let root = unsafe { super::allocate_frame() }.ok_or(PagingError::OutOfMemory)?;
+    zero_frame(root);
+    for index in 256..ENTRY_COUNT {
+        let entry = read_entry(kernel_root, index) & !PTE_USER;
+        write_entry(root, index, entry);
+    }
+    Ok(root)
+}
+
+/// Adds a user page to a private, inactive-or-BSP-owned address space.
+///
+/// # Safety
+/// `root` must be a live root returned by `create_user_root`; the caller owns
+/// `physical_address` until this operation succeeds.
+pub(crate) unsafe fn map_user_page(
+    root: u64,
+    virtual_address: u64,
+    physical_address: u64,
+    flags: PageFlags,
+) -> Result<(), PagingError> {
+    if !udin_udinsys::is_user_canonical(virtual_address) {
+        return Err(PagingError::NonCanonicalAddress);
+    }
+    if flags.bits() & PTE_USER == 0 {
+        return Err(PagingError::UserFlagRequired);
+    }
+    ensure_user_root_mutation_supported(root)?;
+    let _vmm = VMM_LOCK.lock();
+    // SAFETY: Caller owns the private user root and the VMM lock serializes its
+    // page-table and nested PMM operations.
+    unsafe { map_page_locked(root, virtual_address, physical_address, flags) }
 }
 
 /// Reserves an unmapped virtual page so future mappings cannot consume it.
@@ -1491,10 +1549,27 @@ pub(crate) unsafe fn unmap_page(virtual_address: u64) -> Result<PageMapping, Pag
     ensure_runtime_mapping_supported(virtual_address)?;
     let _vmm = VMM_LOCK.lock();
     // SAFETY: The lock serializes all page-table and PMM operations in this VMM path.
-    unsafe { unmap_page_locked(virtual_address) }
+    unsafe { unmap_page_locked(read_cr3() & ADDRESS_MASK, virtual_address) }
 }
 
-unsafe fn unmap_page_locked(virtual_address: u64) -> Result<PageMapping, PagingError> {
+/// Removes a user mapping from a private address space.
+///
+/// # Safety
+/// The caller must own `root` and ensure it is not active on another CPU.
+pub(crate) unsafe fn unmap_user_page(
+    root: u64,
+    virtual_address: u64,
+) -> Result<PageMapping, PagingError> {
+    if !udin_udinsys::is_user_canonical(virtual_address) {
+        return Err(PagingError::NonCanonicalAddress);
+    }
+    ensure_user_root_mutation_supported(root)?;
+    let _vmm = VMM_LOCK.lock();
+    // SAFETY: The caller owns the root and the VMM lock serializes its tables.
+    unsafe { unmap_page_locked(root, virtual_address) }
+}
+
+unsafe fn unmap_page_locked(root: u64, virtual_address: u64) -> Result<PageMapping, PagingError> {
     if !is_canonical(virtual_address) {
         return Err(PagingError::NonCanonicalAddress);
     }
@@ -1502,7 +1577,6 @@ unsafe fn unmap_page_locked(virtual_address: u64) -> Result<PageMapping, PagingE
         return Err(PagingError::UnalignedAddress);
     }
 
-    let root = read_cr3() & ADDRESS_MASK;
     let indices = page_table_indices(virtual_address);
     split_huge_pages(root, virtual_address, indices)?;
     let mut tables = [0u64; 4];
@@ -1540,11 +1614,184 @@ unsafe fn unmap_page_locked(virtual_address: u64) -> Result<PageMapping, PagingE
         unsafe { super::free_frame(tables[level]) }.map_err(|_| PagingError::AllocatorFailure)?;
     }
 
-    let flag_mask = PTE_WRITABLE | PTE_NO_EXECUTE;
+    let flag_mask = PTE_WRITABLE | PTE_USER | PTE_NO_EXECUTE;
     Ok(PageMapping {
         physical_address: leaf & ADDRESS_MASK,
         flags: PageFlags(leaf & flag_mask),
     })
+}
+
+/// Releases an inactive user root after all user pages have been unmapped.
+///
+/// # Safety
+/// `root` must be exclusively owned, inactive on every CPU, and have no
+/// remaining lower-half mappings.
+pub(crate) unsafe fn destroy_user_root(root: u64) -> Result<(), PagingError> {
+    if root == 0 || root & (PAGE_SIZE - 1) != 0 {
+        return Err(PagingError::UnalignedAddress);
+    }
+    if root == KERNEL_ROOT.load(Ordering::Acquire) || root == read_cr3() & ADDRESS_MASK {
+        return Err(PagingError::AddressSpaceActive);
+    }
+    ensure_user_root_mutation_supported(root)?;
+    let _vmm = VMM_LOCK.lock();
+    if (0..256).any(|index| read_entry(root, index) & PTE_PRESENT != 0) {
+        return Err(PagingError::UserMappingsRemain);
+    }
+    // SAFETY: The caller owns this inactive PML4 and all user mappings have
+    // already been detached; VMM -> PMM follows the lock rank order.
+    unsafe { super::free_frame(root) }.map_err(|_| PagingError::AllocatorFailure)
+}
+
+/// Loads a validated address-space root on the current CPU.
+///
+/// # Safety
+/// `root` must be a live, page-aligned PML4 with a valid higher-half kernel map.
+pub(crate) unsafe fn activate_root(root: u64) -> Result<(), PagingError> {
+    if root == 0 || root & (PAGE_SIZE - 1) != 0 || root & !ADDRESS_MASK != 0 {
+        return Err(PagingError::UnalignedAddress);
+    }
+    // SAFETY: The caller retains the root for every thread running in it.
+    reload_cr3(root);
+    Ok(())
+}
+
+/// Copies a bounded user range from mapped pages into kernel RAM.
+///
+/// # Safety
+/// `destination` must be valid for `length` writable bytes.
+pub(crate) unsafe fn copy_from_user(
+    root: u64,
+    source: u64,
+    destination: *mut u8,
+    length: usize,
+) -> Result<(), PagingError> {
+    udin_udinsys::validate_user_range(source, length as u64)
+        .map_err(|_| PagingError::NonCanonicalAddress)?;
+    let _vmm = VMM_LOCK.lock();
+    let mut copied = 0usize;
+    while copied < length {
+        let address = source + copied as u64;
+        let indices = page_table_indices(address);
+        let mut table = root;
+        for index in &indices[..3] {
+            let entry = read_entry(table, *index);
+            if !udin_udinsys::user_page_flags_allow(entry, false) {
+                return Err(PagingError::NotMapped);
+            }
+            table = entry & ADDRESS_MASK;
+        }
+        let leaf = read_entry(table, indices[3]);
+        if !udin_udinsys::user_page_flags_allow(leaf, false) {
+            return Err(PagingError::NotMapped);
+        }
+        let page_offset = (address & (PAGE_SIZE - 1)) as usize;
+        let chunk = (PAGE_SIZE as usize - page_offset).min(length - copied);
+        let source_pointer =
+            (physical_access_address(leaf & ADDRESS_MASK) + page_offset as u64) as *const u8;
+        // SAFETY: The user PTE resolves to a present PMM frame and both ranges
+        // are bounded by the current page and destination length.
+        unsafe {
+            core::ptr::copy_nonoverlapping(source_pointer, destination.add(copied), chunk);
+        }
+        copied += chunk;
+    }
+    Ok(())
+}
+
+/// Copies bounded kernel bytes into a mapped writable user range.
+///
+/// # Safety
+/// `source` must be valid for `length` readable bytes.
+#[allow(dead_code)]
+pub(crate) unsafe fn copy_to_user(
+    root: u64,
+    source: *const u8,
+    destination: u64,
+    length: usize,
+) -> Result<(), PagingError> {
+    validate_user_write(root, destination, length as u64)?;
+    let _vmm = VMM_LOCK.lock();
+    let mut copied = 0usize;
+    while copied < length {
+        let address = destination + copied as u64;
+        let indices = page_table_indices(address);
+        let mut table = root;
+        for index in &indices[..3] {
+            let entry = read_entry(table, *index);
+            if !udin_udinsys::user_page_flags_allow(entry, true) {
+                return Err(PagingError::NotMapped);
+            }
+            table = entry & ADDRESS_MASK;
+        }
+        let leaf = read_entry(table, indices[3]);
+        if !udin_udinsys::user_page_flags_allow(leaf, true) {
+            return Err(PagingError::NotMapped);
+        }
+        let page_offset = (address & (PAGE_SIZE - 1)) as usize;
+        let chunk = (PAGE_SIZE as usize - page_offset).min(length - copied);
+        let destination_pointer =
+            (physical_access_address(leaf & ADDRESS_MASK) + page_offset as u64) as *mut u8;
+        // SAFETY: The user PTE resolves to a writable PMM frame and both ranges
+        // are bounded by the current page and source length.
+        unsafe {
+            core::ptr::copy_nonoverlapping(source.add(copied), destination_pointer, chunk);
+        }
+        copied += chunk;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_user_read(root: u64, source: u64, length: u64) -> Result<(), PagingError> {
+    validate_user_range(root, source, length, false)
+}
+
+pub(crate) fn validate_user_write(
+    root: u64,
+    destination: u64,
+    length: u64,
+) -> Result<(), PagingError> {
+    validate_user_range(root, destination, length, true)
+}
+
+fn validate_user_range(
+    root: u64,
+    address: u64,
+    length: u64,
+    writable: bool,
+) -> Result<(), PagingError> {
+    udin_udinsys::validate_user_range(address, length)
+        .map_err(|_| PagingError::NonCanonicalAddress)?;
+    let _vmm = VMM_LOCK.lock();
+    let mut checked = 0u64;
+    while checked < length {
+        let page_address = address + checked;
+        let indices = page_table_indices(page_address);
+        let mut table = root;
+        for index in &indices[..3] {
+            let entry = read_entry(table, *index);
+            if !udin_udinsys::user_page_flags_allow(entry, writable) {
+                return Err(PagingError::NotMapped);
+            }
+            table = entry & ADDRESS_MASK;
+        }
+        let leaf = read_entry(table, indices[3]);
+        if !udin_udinsys::user_page_flags_allow(leaf, writable) {
+            return Err(PagingError::NotMapped);
+        }
+        checked += (PAGE_SIZE - (page_address & (PAGE_SIZE - 1))).min(length - checked);
+    }
+    Ok(())
+}
+
+fn ensure_user_root_mutation_supported(root: u64) -> Result<(), PagingError> {
+    if root == 0
+        || root == KERNEL_ROOT.load(Ordering::Acquire)
+        || crate::arch::logical_cpu_id() != Some(0)
+    {
+        return Err(PagingError::SmpMutationUnsupported);
+    }
+    Ok(())
 }
 
 /// Changes permissions on one 4 KiB mapping, splitting a huge mapping if needed.

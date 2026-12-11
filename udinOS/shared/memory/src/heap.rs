@@ -51,6 +51,21 @@ impl HeapAllocator {
         }
     }
 
+    pub fn active_allocations(&self) -> usize {
+        self.pages
+            .iter()
+            .map(|page| match page.kind {
+                PAGE_SLAB => page
+                    .slots
+                    .iter()
+                    .map(|word| word.count_ones() as usize)
+                    .sum(),
+                PAGE_LARGE_HEAD => 1,
+                _ => 0,
+            })
+            .sum()
+    }
+
     pub fn allocate(&mut self, layout: Layout) -> Option<usize> {
         let size = layout.size().max(1);
         let alignment = layout.align();
@@ -198,6 +213,25 @@ fn slab_class_index(layout: Layout) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_allocation_count_tracks_slab_and_large_allocations() {
+        let mut allocator = HeapAllocator::new();
+        let slab_layout = Layout::from_size_align(24, 8).unwrap();
+        let large_layout = Layout::from_size_align(HEAP_PAGE_SIZE + 1, HEAP_PAGE_SIZE).unwrap();
+
+        assert_eq!(allocator.active_allocations(), 0);
+        let first = allocator.allocate(slab_layout).unwrap();
+        let second = allocator.allocate(slab_layout).unwrap();
+        let large = allocator.allocate(large_layout).unwrap();
+        assert_eq!(allocator.active_allocations(), 3);
+
+        allocator.deallocate(first, slab_layout).unwrap();
+        assert_eq!(allocator.active_allocations(), 2);
+        allocator.deallocate(second, slab_layout).unwrap();
+        allocator.deallocate(large, large_layout).unwrap();
+        assert_eq!(allocator.active_allocations(), 0);
+    }
 
     #[test]
     fn allocates_and_reuses_slab_slots_with_layout_alignment() {

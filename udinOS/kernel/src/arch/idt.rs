@@ -76,11 +76,13 @@ struct ExceptionFrame {
     vector: u64,
     error_code: u64,
     rip: u64,
+    cs: u64,
 }
 
 const _: () = assert!(core::mem::offset_of!(ExceptionFrame, vector) == 120);
 const _: () = assert!(core::mem::offset_of!(ExceptionFrame, error_code) == 128);
 const _: () = assert!(core::mem::offset_of!(ExceptionFrame, rip) == 136);
+const _: () = assert!(core::mem::offset_of!(ExceptionFrame, cs) == 144);
 
 global_asm!(
     r#"
@@ -112,6 +114,11 @@ exception_common:
     push r13
     push r14
     push r15
+    test byte ptr [rsp + 144], 3
+    jz 1f
+    swapgs
+1:
+    cld
     mov rdi, [rsp + 120]
     mov rsi, [rsp + 128]
     mov rdx, cr2
@@ -120,6 +127,10 @@ exception_common:
     and rsp, -16
     call exception_dispatch
     mov rsp, rbx
+    test byte ptr [rsp + 144], 3
+    jz 2f
+    swapgs
+2:
     test rax, rax
     jz exception_unhandled
     pop r15
@@ -216,11 +227,20 @@ irq_common:
     push r13
     push r14
     push r15
+    test byte ptr [rsp + 144], 3
+    jz 1f
+    swapgs
+1:
+    cld
     mov rdi, [rsp + 120]
     mov rbx, rsp
     and rsp, -16
     call irq_dispatch
     mov rsp, rbx
+    test byte ptr [rsp + 144], 3
+    jz 2f
+    swapgs
+2:
     pop r15
     pop r14
     pop r13
@@ -451,6 +471,24 @@ extern "C" fn exception_dispatch(
     if recover_expected_page_fault(vector, error_code, cr2, frame) {
         return 1;
     }
+    if frame.cs & 3 == 3 {
+        crate::serial::write_raw("User exception: vector=");
+        crate::write_decimal(vector);
+        crate::serial::write_raw(" error=");
+        crate::write_decimal(error_code);
+        crate::serial::write_raw(" CR2=");
+        crate::write_hex(cr2);
+        crate::serial::write_raw(" RIP=");
+        crate::write_hex(frame.rip);
+        crate::serial::write_raw("; terminating process\n");
+        let exit_code = match vector {
+            0 => udin_udinsys::USER_DIVIDE_EXIT_CODE,
+            6 | 13 => udin_udinsys::USER_ILLEGAL_EXIT_CODE,
+            14 => udin_udinsys::USER_PAGE_FAULT_EXIT_CODE,
+            _ => udin_udinsys::USER_ILLEGAL_EXIT_CODE,
+        };
+        crate::scheduler::exit_current_thread_with_code(exit_code);
+    }
     crate::serial::write_raw("CPU exception: ");
     crate::write_decimal(vector);
     crate::serial::write_raw(" error=");
@@ -608,6 +646,7 @@ extern "C" fn irq_dispatch(vector: u64) {
                 if crate::time::on_pit_tick() == 1 {
                     crate::serial::write_raw("PIC timer IRQ0 delivered\n");
                 }
+                crate::scheduler::on_timer_tick();
                 return;
             }
 
@@ -623,6 +662,7 @@ extern "C" fn irq_dispatch(vector: u64) {
             }
             super::apic::pit_tick();
             super::apic::eoi();
+            crate::scheduler::on_timer_tick();
         }
         65 => {
             super::keyboard::handle_irq();

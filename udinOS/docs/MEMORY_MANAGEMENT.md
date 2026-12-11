@@ -84,6 +84,49 @@ HHDM initialization and through the HHDM afterward. Translations are
 invalidated, and an ownership bit prevents cleanup from freeing boot-owned
 page tables.
 
+### User Address Space (UdinSys Milestone 7.1-7.3)
+
+`UserAddressSpace` allocates a private PML4 frame and copies only kernel
+higher-half entries 256–511 from the initialized kernel root. The copied
+entries are supervisor-only; lower-half entries remain empty. User mapping is
+a separate BSP-only VMM path that accepts only lower-half addresses and sets
+`PTE_USER` in every parent and leaf entry. General VMM mutation policy remains
+unchanged: after AP startup, ordinary kernel mapping changes still return
+`SmpMutationUnsupported`.
+
+Each user leaf frame is zeroed before mapping and recorded in the owning
+address-space metadata. `unmap_user_page` targets the explicit private root;
+it detaches the leaf, invalidates the local translation, and frees empty
+`PTE_OWNED_TABLE` ancestors. Process teardown occurs after the scheduler has
+switched to a different CR3 and released its lock; the reaper unmaps tracked
+leaves, frees their PMM frames, then frees the now-empty PML4. HHDM aliases of
+these PMM frames remain supervisor-only.
+
+User pointer reads validate overflow-safe lower-half ranges and require present
+`USER` bits at every page-table level before copying through HHDM into kernel
+memory. Writable copies also require `PTE_WRITABLE` on the leaf. `copy_to_user`
+uses the same traversal and is available for future syscall paths.
+
+The BSP is the only CPU that can load a user root; APs remain parked on the
+kernel root. This intentionally avoids cross-CPU shootdown in the current
+design, but does not establish a general SMP-safe address-space API. User stack
+pages are NX when supported; the no-NX profile cannot enforce execute
+protection.
+
+The ELF64 loader validates `ET_EXEC`/x86-64 headers, program-header bounds,
+segment sizes/alignment, user-space bounds, overlap, and W+X rejection. It
+maps `R`, `RX`, or `RW+NX` pages, copies file bytes and zeros `.bss`, then
+creates a guarded RW+NX stack. Any mapping/write failure invokes complete
+address-space rollback before the process is published to the scheduler.
+
+Milestone 7.3 adds bounded VMA metadata to the address-space owner. Anonymous
+private mappings are page-aligned, non-overlapping, below `USER_SPACE_END`,
+and prohibit `W+X`. `mmap` allocates each PMM page, records the VMA, and
+rolls back mapped pages plus metadata on failure. `munmap` removes an exact
+VMA, unmaps every leaf, frees frames and empty page-table ancestors, and
+invalidates local translations. Process teardown also releases any remaining
+dynamic VMA pages before freeing the private root.
+
 ### Bounded Kernel Heap and `alloc`
 
 The kernel has a fixed 4 MiB heap at `0xffff900000000000`, backed by 1,024
@@ -525,8 +568,10 @@ rollback, and guard-page reservation/fault behavior.
   PMM uses only WB-capable
   Conventional/reclaimable Boot Services ranges; the UC fallback for RAM
   without WB capability is not triggered by the tested OVMF maps.
-  There is no user address space or general virtual-region allocator. The
-  bounded kernel stack allocator uses CPU-affine slots; stack migration is not
+  A BSP-only Ring 3 address space now exists with explicit user-page ownership
+  and a validated ELF64 loader; there is still no general virtual-region
+  allocator. The bounded
+  kernel stack allocator uses CPU-affine slots; stack migration is not
   supported without TLB shootdown. The fixed kernel heap has one end guard.
 - Huge-page splitting is one-way; no coalescing is implemented.
 - PMM, heap, stack-slot, and VMM metadata operations are serialized with ranked
@@ -561,8 +606,11 @@ no unusable, unaccepted, or persistent-memory descriptors; only the generic
 alias-removal and fault/restore probe was exercised for inaccessible memory.
 Scheduler-managed task/thread stacks, stack migration, and cross-CPU TLB
 shootdown remain future work. The identity-map transition is performed before
-AP startup; permission probes remain kernel-mode QEMU checks and do not
-establish user-mode isolation.
+AP startup. Ring 3 isolation is now probed by the Milestone 7.2 QEMU test:
+valid and negative ELF processes occupy lower-half USER pages, while copied
+higher-half kernel mappings remain supervisor-only. The negative process
+verifies kernel-pointer `-EFAULT` and controlled `#PF` termination. This
+verifies the tested QEMU profiles, not broader hardware or SMP safety.
 
 ### Identity-Map Transition Verification
 

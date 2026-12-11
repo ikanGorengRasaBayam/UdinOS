@@ -119,13 +119,22 @@ tersedia.
   QEMU screendump memeriksa piksel header/accent/body, clear, dan pemulihan
   tampilan live setelah PageUp/PageDown; startup flush ditandai melalui serial.
   Validasi `make qemu-test` lulus pada profil single-vCPU APIC/NX,
-  APIC `-smp 4`, APIC `-smp 8`, dan PIC/no-NX; `make test` meluluskan 131
+  APIC `-smp 4`, APIC `-smp 8`, dan PIC/no-NX; `make test` meluluskan 138
   host tests serta formatting check.
-  `make run`/`run-gui` mendukung `QEMU_SMP`; KVM otomatis hanya dipakai untuk
-  1 vCPU. Uji reproduksi KVM 4-vCPU menunjukkan reset/hang saat AP startup,
-  sedangkan TCG 4-vCPU dan KVM 1-vCPU mencapai idle. Profil SMP interaktif
-  sementara memakai TCG; `-no-reboot` mencegah reset menyamar sebagai bootloop.
-  Matriks stabilitas QEMU tetap memakai emulasi software untuk CI.
+  `make run`/`run-gui` mendukung `QEMU_SMP`; KVM dan `-cpu host` otomatis
+  dipakai bila `/dev/kvm` tersedia, dengan fallback TCG dan override
+  `QEMU_ACCEL=`. Diagnosis KVM menemukan AP fault pada far jump long mode:
+  descriptor kode 64-bit belum memiliki Accessed bit, sedangkan GDT/trampoline
+  dipetakan read-only setelah `CR0.WP` aktif. Bit Accessed kini dipra-set.
+  Startup juga menunggu ACK IPI AP→BSP per-AP untuk mencegah koalesensi vector
+  LAPIC saat AP KVM menyelesaikan startup berdekatan. INIT dikirim unicast ke
+  ID MADT; jeda INIT 10 ms dan antar-SIPI 200 µs memakai polling PIT Channel 2
+  berbatas, tanpa ketergantungan IRQ0. KVM 1/4/8 vCPU mencapai idle; profil 4/8
+  meluluskan AP startup, IPI lintas CPU, gate mutasi VMM, dan stress alokasi
+  32 siklus per AP. KVM 8-vCPU lulus pada host ini dengan peringatan QEMU
+  bahwa KVM merekomendasikan maksimum 4 vCPU. `make test` (138 host tests),
+  formatting, dan seluruh matriks `make qemu-test` lulus; matriks CI tetap
+  memakai TCG agar hasil host-independen.
   Kernel menampilkan splash statis lalu
   console teks jika metadata valid. Console menerima teks PS/2
   Set 1 dan mendukung wrap, backspace, newline, tab, serta scroll baris yang
@@ -141,8 +150,9 @@ tersedia.
   `uptime` menggunakan clock monotonic dari PIT IRQ0 pada mode APIC maupun PIC,
   dengan resolusi kira-kira 10 ms. Ini belum
   merupakan shell umum: belum ada argumen command, program, atau proses.
-- Belum ada scheduler/proses, user-space, syscall, storage/UdinFS, networking,
-  shell user-space, atau GUI.
+- Scheduler kooperatif kernel thread tahap 6.1 kini berjalan hanya pada BSP;
+  AP tetap parkir. Proses, user-space, syscall, storage/UdinFS, networking,
+  shell user-space, dan GUI belum tersedia.
 - `make test` menjalankan host unit test bootloader map sizing, UBP, PMM dan
   heap, input, PCI BAR decoding, shell parser, dan terminal. `make qemu-test`
   membangun image lalu menjalankan QMP boot/interaksi untuk single-vCPU APIC,
@@ -483,8 +493,9 @@ sesuai kontrak UBP. Hasil dan batas verifikasi ada di
 
 - PIT IRQ0 kini menyediakan counter monotonic bersama untuk jalur APIC dan
   fallback PIC; built-in `uptime` melaporkan waktu millisecond dengan resolusi
-  nominal sekitar 10 ms. Ini bukan high-resolution clock dan belum ada sleep,
-  timeout scheduler, atau clock berbasis TSC.
+  nominal sekitar 10 ms. Milestone 6.2 memakai counter ini untuk sleep deadline
+  dan time-slice BSP; ini tetap bukan high-resolution clock atau clock berbasis
+  TSC.
 - Progress 2026-12-09: `make qemu-test` mengonfirmasi sekurangnya 100 PIT ticks
   pada APIC/NX dan PIC/no-NX, menguji konversi waktu terhadap divisor PIT, dan
   memastikan dua pembacaan command `uptime` meningkat di tiap profil.
@@ -495,8 +506,9 @@ sesuai kontrak UBP. Hasil dan batas verifikasi ada di
 - Progress snapshot: QEMU memvalidasi konversi pasangan tick/waktu pada marker
   boot dan output `uptime`, serta memastikan pembacaan berikutnya meningkat
   pada APIC/NX dan PIC/no-NX.
-- Sumber waktu masih PIT; ini belum abstraksi beberapa clock source, high-
-  resolution timer, deadline, sleep, atau scheduler timeout.
+- Sumber waktu masih PIT; deadline sleep dan kuantum scheduler dasar tersedia
+  pada BSP, tetapi belum ada abstraksi beberapa clock source, high-resolution
+  timer, timer per-thread yang independen, atau sleep AP/SMP.
 - `kernel/src/sync.rs` menyediakan `InterruptSpinLock<T>` dengan akuisisi
   atomik, guard RAII yang tidak dapat dipindah CPU, dan pemulihan status IF
   sebelumnya. Guard menonaktifkan interrupt maskable lokal sampai lock dilepas.
@@ -542,6 +554,13 @@ sesuai kontrak UBP. Hasil dan batas verifikasi ada di
   menyalakan tujuh AP secara berurutan. Kedua profil memverifikasi logical/APIC
   identity, acknowledgement IPI AP→BSP, dan satu IPI terarah BSP→setiap AP.
   Profil PIC/no-NX tetap melaporkan skip APIC secara eksplisit.
+- Progress KVM AP: pada QEMU 11.1.3/KVM, AP sebelumnya berhenti di far jump
+  protected-to-long-mode karena CPU perlu mengubah Accessed bit descriptor
+  kode, tetapi trampoline/GDT bersifat read-only dengan `CR0.WP=1`. Descriptor
+  64-bit kini dipra-set Accessed. ACK AP→BSP juga ditunggu per-AP agar vector
+  yang sama tidak terkoalesi pada LAPIC ketika AP berjalan cepat. KVM 4/8
+  mencapai seluruh AP online dan menyelesaikan cross-CPU IPI serta stress
+  allocator/stack 32 iterasi per AP.
 
 **Gate terbatas terpenuhi:** startup AP dan IPI xAPIC dasar telah diverifikasi
 berulang di QEMU sampai batas delapan CPU. AP menjalankan stress heap dan stack
@@ -586,30 +605,134 @@ driver yang gagal tidak merusak perangkat lain; HCL hanya berisi hasil nyata.
 
 ### 6. Proses, Thread, dan Scheduler
 
-- Definisikan lifecycle proses/thread, stack, kepemilikan address space, dan
-  state transisi.
-- Implementasikan context switch dan scheduler kooperatif terlebih dahulu,
-  kemudian preemptive berbasis timer.
-- Tambahkan sleep/block/wakeup, cleanup resource, dan primitive sinkronisasi
-  yang diperlukan.
-- Uji fairness dasar, yield, timer preemption, exit/reaping, serta jalur panic.
+- **Milestone 6.1 — scheduler kooperatif BSP: implementasi dan gate awal lulus.**
+  TCB memiliki ID bergenerasi, lifecycle, stack dinamis ber-guard, saved context
+  x86-64, FIFO runqueue, trampoline entry/exit, pembaruan TSS.RSP0, serta
+  reaping setelah stack tidak aktif. Context switch menyimpan RFLAGS dan
+  register callee-saved SysV. Idle thread terdaftar per BSP; AP tetap memakai
+  `sti; hlt` dan tidak masuk scheduler. Lock scheduler dilepas sebelum
+  context-switch atau Drop stack agar jalur `KStack -> Heap -> VMM -> PMM`
+  tetap terjaga.
+- Pool TCB memiliki 64 slot; kapasitas kernel thread efektif juga dibatasi slot
+  stack global yang digunakan stack bootstrap/TSS/IST/AP. Stack thread baru
+  memakai 16 halaman dengan guard. Host tests memeriksa lifecycle, FIFO/
+  round-robin, reuse ID tanpa menerima stale handle, serta accounting alokasi.
+- Probe QEMU menjalankan tiga thread yang masing-masing yield delapan putaran,
+  dengan lima yield per putaran, memeriksa register callee-saved dan IF di
+  seberang context switch, lalu
+  memeriksa reaping serta kembalinya jumlah stack dan heap aktif ke baseline.
+- **Milestone 6.2 — timer preemption dan sleep/wakeup BSP: gate lulus.** PIT
+  IRQ0 menjadi tick scheduler 100 Hz pada PIC maupun APIC. Kuantum lima tick
+  (sekitar 50 ms) memberi preemption round-robin; handler mengirim EOI sebelum
+  callback scheduler. Callback memeriksa IF dan lock-depth/rank aktif, memakai
+  `need_resched` untuk defer bila tidak aman, dan melepas scheduler lock sebelum
+  context switch. LAPIC timer vector 66 tidak dihitung sebagai tick kedua.
+- `sleep_ms()` memakai deadline monotonic dan deadline queue terurut; sleeper
+  yang jatuh tempo masuk ke depan runqueue. `WaitQueue` menyediakan wait,
+  wake-one, dan wake-all dengan lock order wait queue -> scheduler; AP tetap
+  parkir dan tidak memakai API tersebut.
+- Probe QEMU menjalankan dua thread CPU-bound tanpa yield selama 30 PIT ticks,
+  satu sleeper 120 ms (batas bangun 150 ms), serta dua waiter yang menguji
+  wake-one/wake-all. Semua thread harus selesai dan jumlah TCB, stack, serta
+  heap aktif kembali ke baseline.
+- `make test` (143 host tests), formatting, `make kernel`, dan matriks penuh
+  `make qemu-test` lulus: APIC/NX satu CPU, APIC `-smp 4`, APIC `-smp 8`, dan
+  PIC/no-NX. Rincian desain, batas dukungan, serta hasil verifikasi ada di
+  [`docs/SCHEDULER.md`](docs/SCHEDULER.md).
+- **Milestone 6.3 — process ownership dan cleanup: gate lulus.** `ProcessId`
+  bergenerasi dan process table bounded (16 slot) menghubungkan setiap TCB ke
+  pemiliknya; slot/PID 0 menjadi kernel process permanen untuk idle dan seluruh
+  kernel thread. Setiap process memiliki daftar thread; PID 0 dan process
+  kernel memakai root kernel bersama, sedangkan process user Tahap 7.1 memiliki
+  root PML4 privat dan frame halaman user sendiri. AP tetap parkir pada root
+  kernel; penjadwalan dan mutasi root user tetap BSP-only.
+- Lifecycle process adalah `Alive -> Exiting -> Zombie -> Terminated`.
+  Reaper melepas keanggotaan TCB, slot TCB, dan stack ber-guard hanya setelah
+  stack tidak aktif; setelah anggota terakhir dilepas, process menjadi Zombie.
+  `join_process()` mendukung satu joiner, mengembalikan exit code, lalu mereap
+  slot process. Exit normal memakai code 0; exit code non-zero pertama dari
+  anggota process dipertahankan.
+- Panic handler mengubah panic thread BSP menjadi controlled abort hanya saat
+  IF aktif dan lock-depth/rank nol. Karena build memakai `panic=abort`, tidak
+  ada unwinding. Panic dalam lock/critical section, interrupt context, idle,
+  atau sebelum scheduler aktif tetap fail-stop. AP tetap parkir `sti; hlt`;
+  scheduler/process table saat ini BSP-only.
+- Probe boot menjalankan empat siklus, tiap siklus membuat dua process dengan
+  beberapa thread yang menjalani preemption, sleep, panic abort, join, dan reap.
+  Probe memeriksa exit code serta pengembalian slot TCB/process, stack dan heap
+  tepat ke baseline.
+- **Gate Tahap 6 terpenuhi.** `make test` (146 host tests), formatting,
+  `make kernel`, serta matriks `make qemu-test` lulus pada APIC/NX satu CPU,
+  APIC `-smp 4`, APIC `-smp 8`, PIC/no-NX, dan KVM `-smp 4` pada host yang
+  memiliki `/dev/kvm`. Rincian kontrak serta batas migrasi ke Tahap 7 ada di
+  [`docs/SCHEDULER.md`](docs/SCHEDULER.md).
 
 **Gate:** banyak thread berjalan dan berhenti berulang tanpa korupsi state atau
-resource yang tertinggal; kebijakan scheduler terdokumentasi.
+resource yang tertinggal; kebijakan scheduler dan process ownership
+terdokumentasi. **Status: terpenuhi untuk scope BSP saat ini.**
 
 ### 7. Isolasi User-space, ELF64, dan UdinSys
 
-- Tetapkan ABI UdinSys internal: calling convention, struktur data, error, dan
-  versi kontrak.
-- Buat address space Ring 3, transisi CPU, validasi pointer user, serta loader
-  ELF64 dengan permission segmen.
-- Implementasikan syscall minimum yang diperlukan untuk menjalankan dan
-  menghentikan program; perluas ABI hanya dengan tes dan dokumentasi.
+- **Milestone 7.1 — UdinSys ABI v1 dan fondasi Ring 3: gate lulus.** ABI
+  memakai nomor di RAX, argumen RDI/RSI/RDX/R10/R8/R9, hasil RAX, dan errno
+  negatif (`EINVAL`, `EFAULT`, `ENOMEM`, `ENOSYS`). Nomor awal: `SYS_EXIT`,
+  `SYS_WRITE`, `SYS_YIELD`, `SYS_SLEEP_MS`, dan `SYS_GETPID`.
+- GDT user selectors `0x1b`/`0x23` dan MSR EFER.SCE/STAR/LSTAR/FMASK
+  dikonfigurasi. Entry SYSCALL memakai SWAPGS dan stack per-CPU; return
+  sementara memakai IRETQ. Stub IRQ/exception menjalankan CLD sebelum handler
+  Rust agar DF dari Ring 3 tidak melanggar ABI; IRETQ memulihkan flags user.
+  Process user mendapat PML4 privat: entri
+  higher-half 256–511 diwarisi supervisor-only, lower-half dimulai kosong,
+  dan mapping user memasang PTE_USER di semua level. Reaper berpindah CR3,
+  melepas lock scheduler, lalu membebaskan frame data/tabel/root.
+- Scheduler dan mutasi user-root tetap BSP-only. AP parkir pada root kernel,
+  sehingga milestone ini tidak mengklaim TLB shootdown atau keamanan SMP.
+  NX stack berlaku jika CPU mendukung; profil PIC/no-NX melewati perlindungan
+  eksekusi hardware tetapi tetap menguji transisi Ring 3.
+- Probe QEMU masuk Ring 3 dengan IRETQ, menjalankan GETPID/YIELD/SLEEP_MS/
+  WRITE/EXIT, dan memverifikasi exit status serta hitungan stack, heap, slot
+  proses/thread, dan frame PMM kembali tepat ke baseline.
+- **Milestone 7.2 — validasi pointer, fault isolation, dan ELF64 loader: gate lulus.**
+  `validate_user_range` memeriksa null, overflow, batas lower-half, serta
+  `PTE_USER`/`PTE_WRITABLE` per halaman. `SYS_WRITE` menolak pointer kernel
+  dengan `-EFAULT` sebelum dereference. Exception dari CPL 3 (`#PF`, `#GP`,
+  `#UD`, `#DE`) kini mengakhiri proses dengan exit code `-EFAULT`, `-EINVAL`,
+  atau `-EDOM`; exception Ring 0 tetap fatal.
+- Loader ELF64 `ET_EXEC` x86-64 memvalidasi header, program-header table,
+  ukuran/alignment, batas user, overlap, W+X, dan entry executable. Segmen
+  `R/RX/RW+NX` dipetakan, file bytes disalin, `.bss` dinolkan, dan stack
+  RW+NX tiga halaman memiliki guard page. Gagal pemetaan atau inisialisasi
+  menjalankan rollback lengkap frame/tabel/root.
+- Probe valid menjalankan `GETPID`, `WRITE` pesan `.rodata`, memverifikasi
+  `.bss` nol, dan `EXIT(0)`. Probe negatif memastikan pointer kernel
+  `SYS_WRITE` menghasilkan `-EFAULT`, lalu memicu `#PF` Ring 3 dan exit
+  `-EFAULT` tanpa menghentikan kernel.
+- **Milestone 7.3 — SYSRET, mmap/munmap, dan pipe IPC: gate lulus.**
+  Return syscall murni memakai `SYSRETQ` dengan validasi `RCX` canonical,
+  sementara entry awal dan context interrupt/preemption tetap memakai
+  `IRETQ`. `SYS_MMAP`/`SYS_MUNMAP` melacak VMA anon, menegakkan W^X,
+  overlap/alignment/overflow, dan melepaskan frame/tabel pada teardown.
+- Descriptor per-process berkapasitas 16 menyediakan fd 0/1/2 serta pipe
+  reader/writer. Pipe 4096-byte memakai WaitQueue untuk blocking, EOF/EPIPE,
+  dan lifecycle close. `SYS_WAITPID` memvalidasi status pointer dan memakai
+  join/reap generation-safe.
+- Probe QEMU memverifikasi mmap RW, read/write, munmap, fault post-unmap,
+  komunikasi dua process melalui pipe, serta sinkronisasi waitpid; semua
+  resource kembali ke baseline.
+- **Verifikasi 7.3:** `make test` lulus 162 host tests; `make kernel` lulus;
+  `make qemu-test` lulus pada APIC/NX 1-vCPU, APIC `-smp 4`, APIC `-smp 8`,
+  PIC/no-NX, dan KVM `-smp 4` pada host yang memiliki `/dev/kvm`.
+  Detail ABI ada di [`docs/UDINSYS_ABI.md`](docs/UDINSYS_ABI.md), lifecycle di
+  [`docs/SCHEDULER.md`](docs/SCHEDULER.md), dan mapping di
+  [`docs/MEMORY_MANAGEMENT.md`](docs/MEMORY_MANAGEMENT.md).
+- **Milestone berikutnya 8.1:** driver block Virtio dan API block/cache
+  sebelum UdinFS.
 - Tambahkan IPC dasar jika diperlukan oleh init dan layanan.
 
-**Gate:** program uji ELF64 berjalan di Ring 3, tidak dapat mengakses memori
-kernel, syscall memvalidasi argumen, dan program dapat exit tanpa merusak proses
-lain.
+**Gate Tahap 7:** program uji ELF64 berjalan di Ring 3, tidak dapat mengakses
+memori kernel, syscall memvalidasi argumen, dan program dapat exit tanpa
+merusak proses lain. **Gate Tahap 7 terpenuhi** oleh Milestone 7.1-7.3;
+layanan user-space, VFS, dan storage masuk tahap berikutnya.
 
 ### 8. Block Storage dan UdinFS
 
@@ -626,8 +749,8 @@ yang belum dibuktikan.
 
 ### 9. VFS dan Layanan Sistem
 
-- Satukan file, direktori, device, pipe, dan filesystem melalui VFS.
-- Tambahkan descriptor per proses, mount table, `/dev`, dan `/sys` secara
+- Integrasikan pipe dan descriptor per proses yang sudah ada ke VFS.
+- Tambahkan mount table, `/dev`, dan `/sys` secara
 bertahap.
 - Implementasikan layanan dasar untuk logging, waktu, perangkat, storage, dan
 supervisi proses sesuai kebutuhan nyata.

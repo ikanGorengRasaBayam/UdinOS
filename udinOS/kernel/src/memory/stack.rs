@@ -304,3 +304,7 @@ pub(crate) unsafe fn verify_dynamic_allocator(nx_enabled: bool) -> Result<(), &'
     }
     Ok(())
 }
+
+pub(crate) fn active_slot_count() -> usize {
+    STACK_SLOTS.lock().active_count()
+}

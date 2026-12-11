@@ -8,11 +8,8 @@ OVMF_CODE := /usr/share/edk2/x64/OVMF_CODE.4m.fd
 OVMF_VARS := /usr/share/edk2/x64/OVMF_VARS.4m.fd
 BUILD_DIR := build
 QEMU_SMP ?= 4
-ifeq ($(QEMU_SMP),1)
 QEMU_ACCEL ?= $(shell if test -r /dev/kvm -a -w /dev/kvm; then printf '%s' '-enable-kvm'; fi)
-else
-QEMU_ACCEL ?=
-endif
+QEMU_CPU ?= $(if $(filter -enable-kvm,$(QEMU_ACCEL)),host,)
 
 build: boot kernel
 
@@ -27,7 +24,7 @@ kernel:
 	cp target/x86_64-udin-kernel/release/udin-kernel $(BUILD_DIR)/esp/udin-kernel.elf
 
 test:
-	cargo test -p udinboot -p udin-ubp -p udin-memory -p udin-input -p udin-pci -p udin-shell -p udin-terminal
+	cargo test -p udinboot -p udin-ubp -p udin-memory -p udin-input -p udin-pci -p udin-shell -p udin-scheduler -p udin-terminal -p udin-udinsys -p udin-elf
 
 qemu-test: image
 	python3 scripts/qemu_stability.py --image $(BUILD_DIR)/udin-os.img --ovmf-code $(OVMF_CODE) --ovmf-vars $(OVMF_VARS)
@@ -45,7 +42,7 @@ image: boot kernel
 
 run-gui: image
 	qemu-system-x86_64 -machine q35 -m 256M \
-		$(QEMU_ACCEL) -smp $(QEMU_SMP) \
+		$(QEMU_ACCEL) $(if $(QEMU_CPU),-cpu $(QEMU_CPU),) -smp $(QEMU_SMP) \
 		-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
 		-drive if=pflash,format=raw,readonly=on,file=$(OVMF_VARS) \
 		-drive format=raw,file=$(BUILD_DIR)/udin-os.img,if=ide \
@@ -53,7 +50,7 @@ run-gui: image
 
 run: image
 	qemu-system-x86_64 -machine q35 -m 256M \
-		$(QEMU_ACCEL) -smp $(QEMU_SMP) \
+		$(QEMU_ACCEL) $(if $(QEMU_CPU),-cpu $(QEMU_CPU),) -smp $(QEMU_SMP) \
 		-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
 		-drive if=pflash,format=raw,readonly=on,file=$(OVMF_VARS) \
 		-drive format=raw,file=$(BUILD_DIR)/udin-os.img,if=ide \

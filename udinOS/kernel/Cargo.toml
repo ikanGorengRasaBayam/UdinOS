@@ -10,7 +10,10 @@ udin-memory = { path = "../shared/memory" }
 udin-input = { path = "../shared/input" }
 udin-pci = { path = "../shared/pci" }
 udin-shell = { path = "../shared/shell" }
+udin-scheduler = { path = "../shared/scheduler" }
 udin-terminal = { path = "../shared/terminal" }
+udin-udinsys = { path = "../shared/udinsys" }
+udin-elf = { path = "../shared/elf" }
 
 [[bin]]
 name = "udin-kernel"

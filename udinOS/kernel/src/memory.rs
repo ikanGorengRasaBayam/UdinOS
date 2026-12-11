@@ -5,6 +5,7 @@ use crate::sync::{InterruptSpinLock, PMM_LOCK_RANK};
 use udin_memory::{FrameAllocator, InitError};
 use udin_ubp::MemoryMapEntry;
 
+pub(crate) mod address_space;
 pub(crate) mod heap;
 pub(crate) mod paging;
 pub(crate) mod stack;

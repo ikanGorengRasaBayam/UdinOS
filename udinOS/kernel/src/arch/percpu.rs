@@ -1,6 +1,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 const IA32_GS_BASE: u32 = 0xc000_0101;
+const IA32_KERNEL_GS_BASE: u32 = 0xc000_0102;
 const MAX_CPU_LOCALS: usize = 256;
 const NO_APIC_ID: u32 = u32::MAX;
 
@@ -10,6 +11,10 @@ struct CpuLocal {
     logical_id: AtomicU32,
     apic_id: AtomicU32,
     online: AtomicBool,
+    current_thread_id: AtomicU64,
+    idle_thread_id: AtomicU64,
+    syscall_kernel_rsp: AtomicU64,
+    syscall_user_rsp: AtomicU64,
 }
 
 impl CpuLocal {
@@ -19,12 +24,18 @@ impl CpuLocal {
             logical_id: AtomicU32::new(0),
             apic_id: AtomicU32::new(NO_APIC_ID),
             online: AtomicBool::new(false),
+            current_thread_id: AtomicU64::new(0),
+            idle_thread_id: AtomicU64::new(0),
+            syscall_kernel_rsp: AtomicU64::new(0),
+            syscall_user_rsp: AtomicU64::new(0),
         }
     }
 }
 
 const _: () = assert!(core::mem::size_of::<CpuLocal>() == 64);
 const _: () = assert!(core::mem::offset_of!(CpuLocal, self_pointer) == 0);
+const _: () = assert!(core::mem::offset_of!(CpuLocal, syscall_kernel_rsp) == 40);
+const _: () = assert!(core::mem::offset_of!(CpuLocal, syscall_user_rsp) == 48);
 
 static CPU_LOCALS: [CpuLocal; MAX_CPU_LOCALS] = [const { CpuLocal::empty() }; MAX_CPU_LOCALS];
 
@@ -42,6 +53,10 @@ pub(crate) fn initialize_bootstrap(apic_id: Option<u32>) -> Result<CpuLocalInfo,
     local
         .apic_id
         .store(apic_id.unwrap_or(NO_APIC_ID), Ordering::Relaxed);
+    local.current_thread_id.store(0, Ordering::Relaxed);
+    local.idle_thread_id.store(0, Ordering::Relaxed);
+    local.syscall_kernel_rsp.store(0, Ordering::Relaxed);
+    local.syscall_user_rsp.store(0, Ordering::Relaxed);
     local.self_pointer.store(pointer, Ordering::Relaxed);
     local.online.store(true, Ordering::Release);
 
@@ -72,6 +87,10 @@ pub(crate) fn initialize_application_processor(
     let pointer = local as *const CpuLocal as u64;
     local.logical_id.store(logical_id, Ordering::Relaxed);
     local.apic_id.store(apic_id, Ordering::Relaxed);
+    local.current_thread_id.store(0, Ordering::Relaxed);
+    local.idle_thread_id.store(0, Ordering::Relaxed);
+    local.syscall_kernel_rsp.store(0, Ordering::Relaxed);
+    local.syscall_user_rsp.store(0, Ordering::Relaxed);
     local.self_pointer.store(pointer, Ordering::Release);
     write_gs_base(pointer);
     local.online.store(true, Ordering::Release);
@@ -93,7 +112,28 @@ fn write_gs_base(pointer: u64) {
             in("edx") (pointer >> 32) as u32,
             options(nostack),
         );
+        core::arch::asm!(
+            "wrmsr",
+            in("ecx") IA32_KERNEL_GS_BASE,
+            in("eax") 0u32,
+            in("edx") 0u32,
+            options(nostack),
+        );
     }
+}
+
+pub(crate) fn set_syscall_kernel_stack_top(stack_top: u64) -> bool {
+    if stack_top == 0 || stack_top & 0xf != 0 {
+        return false;
+    }
+    let Some(local) = current_local() else {
+        return false;
+    };
+    if !local.online.load(Ordering::Acquire) {
+        return false;
+    }
+    local.syscall_kernel_rsp.store(stack_top, Ordering::Release);
+    true
 }
 
 pub(crate) fn current() -> Option<CpuLocalInfo> {
@@ -101,12 +141,50 @@ pub(crate) fn current() -> Option<CpuLocalInfo> {
     if !local.online.load(Ordering::Acquire) {
         return None;
     }
-
     let apic_id = local.apic_id.load(Ordering::Relaxed);
     Some(CpuLocalInfo {
         logical_id: local.logical_id.load(Ordering::Relaxed),
         apic_id: (apic_id != NO_APIC_ID).then_some(apic_id),
     })
+}
+
+pub(crate) fn set_scheduler_thread_ids(current: u64, idle: u64) -> bool {
+    let Some(local) = current_local() else {
+        return false;
+    };
+    if !local.online.load(Ordering::Acquire) {
+        return false;
+    }
+    local.idle_thread_id.store(idle, Ordering::Relaxed);
+    local.current_thread_id.store(current, Ordering::Release);
+    true
+}
+
+pub(crate) fn set_current_thread_id(current: u64) -> bool {
+    let Some(local) = current_local() else {
+        return false;
+    };
+    if !local.online.load(Ordering::Acquire) {
+        return false;
+    }
+    local.current_thread_id.store(current, Ordering::Release);
+    true
+}
+
+pub(crate) fn current_thread_id() -> Option<u64> {
+    let local = current_local()?;
+    local
+        .online
+        .load(Ordering::Acquire)
+        .then(|| local.current_thread_id.load(Ordering::Acquire))
+}
+
+pub(crate) fn idle_thread_id() -> Option<u64> {
+    let local = current_local()?;
+    local
+        .online
+        .load(Ordering::Acquire)
+        .then(|| local.idle_thread_id.load(Ordering::Acquire))
 }
 
 fn current_local() -> Option<&'static CpuLocal> {

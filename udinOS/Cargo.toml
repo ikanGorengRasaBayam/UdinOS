@@ -6,7 +6,10 @@ members = [
   "shared/input",
   "shared/pci",
   "shared/shell",
+  "shared/scheduler",
   "shared/terminal",
+  "shared/udinsys",
+  "shared/elf",
   "bootloader/udinboot",
   "kernel",
 ]

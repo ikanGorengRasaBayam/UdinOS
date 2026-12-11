@@ -1,6 +1,29 @@
 # Changelog
 
-## Unreleased - interactive QEMU SMP boot-loop mitigation
+## Unreleased - KVM multi-vCPU AP startup stabilization
+
+- Fixed the AP long-mode transition fault: the 64-bit code descriptor's
+  Accessed bit is pre-set because the low trampoline/GDT page is read-only and
+  `CR0.WP` is enabled before the far jump. QEMU monitor inspection had shown AP
+  execution stopped at that far-jump instruction.
+- AP-to-BSP startup IPI acknowledgements are now awaited per AP before the next
+  AP starts, avoiding same-vector LAPIC pending-bit coalescing on fast KVM runs.
+  INIT assert/deassert target each MADT APIC ID; bounded PIT Channel 2 polling
+  provides INIT and SIPI delays without depending on IRQ0.
+- `make run` and `make run-gui` select KVM with `-cpu host` automatically when
+  `/dev/kvm` is accessible and fall back to TCG otherwise. `QEMU_ACCEL=` forces
+  TCG; `-no-reboot`/`-no-shutdown` keep resets visible.
+- Verification: KVM `-smp 1`, `-smp 4`, and `-smp 8` reached kernel idle and
+  timer probes. KVM 4/8 also passed AP online, cross-CPU IPI, VMM mutation-gate,
+  lock contention, and 32 allocator/stack stress cycles per AP. The KVM 8-vCPU
+  run passed despite QEMU warning that the host recommends at most 4 vCPUs.
+  `make test` passed 131 host tests, formatting passed, and `make qemu-test`
+  passed its full four-profile matrix including terminal, framebuffer, and
+  scrollback checks. Default `make run QEMU_SMP=4` and
+  `make run-gui QEMU_SMP=4` both reached four-CPU online, allocator stress, and
+  timer milestones before being stopped by the test timeout.
+
+## Historical - initial interactive QEMU SMP workaround (superseded)
 
 - Reproduced `make run` and `make run-gui` resetting repeatedly with their
   auto-selected KVM + 4-vCPU configuration. Serial output reached AP `INIT
@@ -20,7 +43,8 @@
   boot probes. After the mitigation, default `make run` and `make run-gui`
   both completed 4-vCPU AP startup, allocator stress, and timer probes;
   `make qemu-test` passed all four software-emulated profiles. Multi-vCPU KVM
-  remains unsupported pending a focused AP-startup fix.
+  was still unsupported at that point. The current launcher policy and AP
+  startup status are recorded in the newer KVM stabilization entry above.
 
 ## Unreleased - bounded kernel heap and Rust `alloc`
 

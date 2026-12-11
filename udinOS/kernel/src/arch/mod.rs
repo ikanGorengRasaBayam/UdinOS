@@ -2,12 +2,13 @@
 // Copyright (c) 2026 Udin OS Contributors
 
 mod apic;
+pub(crate) mod context_switch;
 mod gdt;
 mod idt;
 mod keyboard;
 mod mouse;
 mod pci;
-mod percpu;
+pub(crate) mod percpu;
 mod pic;
 mod rtc;
 mod smp;
@@ -23,6 +24,16 @@ pub fn init_cpu() {
 
 pub(crate) fn logical_cpu_id() -> Option<u32> {
     percpu::current().map(|cpu| cpu.logical_id)
+}
+
+pub(crate) fn set_current_rsp0(stack_top: u64) -> bool {
+    let Some(logical_id) = logical_cpu_id().and_then(|id| usize::try_from(id).ok()) else {
+        return false;
+    };
+    // SAFETY: Scheduler callers have interrupts disabled and select the current
+    // CPU's active stack, which remains mapped for the task's lifetime.
+    (unsafe { gdt::set_current_rsp0(logical_id, stack_top) })
+        && percpu::set_syscall_kernel_stack_top(stack_top)
 }
 
 pub(crate) fn multiprocessor_online() -> bool {

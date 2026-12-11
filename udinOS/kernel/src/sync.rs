@@ -2,7 +2,7 @@ use core::cell::UnsafeCell;
 use core::hint::spin_loop;
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 pub(crate) const KSTACK_LOCK_RANK: u8 = 1;
 pub(crate) const HEAP_LOCK_RANK: u8 = 2;
@@ -11,6 +11,8 @@ pub(crate) const PMM_LOCK_RANK: u8 = 4;
 const MAX_LOCK_CPUS: usize = 8;
 
 static ACTIVE_LOCK_RANKS: [AtomicU8; MAX_LOCK_CPUS] = [const { AtomicU8::new(0) }; MAX_LOCK_CPUS];
+static ACTIVE_LOCK_DEPTHS: [AtomicUsize; MAX_LOCK_CPUS] =
+    [const { AtomicUsize::new(0) }; MAX_LOCK_CPUS];
 
 /// A non-reentrant spin lock that masks local maskable interrupts while held.
 ///
@@ -60,6 +62,7 @@ impl<T> InterruptSpinLock<T> {
         if self.rank != 0 {
             ACTIVE_LOCK_RANKS[cpu].store(self.rank, Ordering::Relaxed);
         }
+        increment_lock_depth(cpu);
 
         InterruptSpinLockGuard {
             lock: self,
@@ -89,6 +92,7 @@ impl<T> InterruptSpinLock<T> {
         if self.rank != 0 {
             ACTIVE_LOCK_RANKS[cpu].store(self.rank, Ordering::Relaxed);
         }
+        increment_lock_depth(cpu);
 
         Some(InterruptSpinLockGuard {
             lock: self,
@@ -132,6 +136,7 @@ impl<T> Drop for InterruptSpinLockGuard<'_, T> {
             ACTIVE_LOCK_RANKS[self.cpu].store(self.previous_rank, Ordering::Relaxed);
         }
         self.lock.locked.store(false, Ordering::Release);
+        decrement_lock_depth(self.cpu);
         restore_interrupts(self.interrupts_were_enabled);
     }
 }
@@ -160,6 +165,44 @@ fn lock_order_violation() -> ! {
 pub(crate) fn kernel_stack_lock_held() -> bool {
     let cpu = lock_cpu_index();
     ACTIVE_LOCK_RANKS[cpu].load(Ordering::Relaxed) == KSTACK_LOCK_RANK
+}
+
+pub(crate) fn interrupt_preemption_is_safe() -> bool {
+    let cpu = lock_cpu_index();
+    let flags: u64;
+    // SAFETY: Reading RFLAGS does not change processor state.
+    unsafe { core::arch::asm!("pushfq", "pop {}", out(reg) flags, options(nomem, nostack)) };
+    flags & (1 << 9) == 0
+        && ACTIVE_LOCK_DEPTHS[cpu].load(Ordering::Acquire) == 0
+        && ACTIVE_LOCK_RANKS[cpu].load(Ordering::Relaxed) == 0
+}
+
+pub(crate) fn controlled_thread_abort_is_safe() -> bool {
+    let cpu = lock_cpu_index();
+    let flags: u64;
+    // SAFETY: Reading RFLAGS does not change processor state.
+    unsafe { core::arch::asm!("pushfq", "pop {}", out(reg) flags, options(nomem, nostack)) };
+    flags & (1 << 9) != 0
+        && ACTIVE_LOCK_DEPTHS[cpu].load(Ordering::Acquire) == 0
+        && ACTIVE_LOCK_RANKS[cpu].load(Ordering::Relaxed) == 0
+}
+
+fn increment_lock_depth(cpu: usize) {
+    if ACTIVE_LOCK_DEPTHS[cpu]
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |depth| {
+            depth.checked_add(1)
+        })
+        .is_err()
+    {
+        lock_order_violation();
+    }
+}
+
+fn decrement_lock_depth(cpu: usize) {
+    let previous = ACTIVE_LOCK_DEPTHS[cpu].fetch_sub(1, Ordering::Relaxed);
+    if previous == 0 {
+        lock_order_violation();
+    }
 }
 
 fn disable_interrupts() -> bool {

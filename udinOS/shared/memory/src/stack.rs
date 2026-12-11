@@ -58,6 +58,10 @@ impl StackSlotAllocator {
         }
     }
 
+    pub fn active_count(&self) -> usize {
+        self.active.iter().filter(|active| **active).count()
+    }
+
     pub fn reserve(&mut self, requested: Option<usize>) -> Result<StackSlotToken, StackSlotError> {
         self.reserve_matching(requested, None)
     }
@@ -270,6 +274,16 @@ mod tests {
             },
         );
         (result, allocated_frames.get(), mapped_frames.get())
+    }
+
+    #[test]
+    fn active_count_tracks_reserved_stack_slots() {
+        let mut allocator = StackSlotAllocator::new();
+        assert_eq!(allocator.active_count(), 0);
+        let token = allocator.reserve(None).unwrap();
+        assert_eq!(allocator.active_count(), 1);
+        allocator.cancel(token).unwrap();
+        assert_eq!(allocator.active_count(), 0);
     }
 
     #[test]

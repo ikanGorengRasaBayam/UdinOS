@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "udin-elf"
+version = "0.1.0"
+
+[[package]]
 name = "udin-input"
 version = "0.1.0"
 
@@ -10,12 +14,15 @@ version = "0.1.0"
 name = "udin-kernel"
 version = "0.1.0"
 dependencies = [
+ "udin-elf",
  "udin-input",
  "udin-memory",
  "udin-pci",
+ "udin-scheduler",
  "udin-shell",
  "udin-terminal",
  "udin-ubp",
+ "udin-udinsys",
 ]
 
 [[package]]
@@ -33,6 +40,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "udin-scheduler"
+version = "0.1.0"
+
+[[package]]
 name = "udin-shell"
 version = "0.1.0"
 
@@ -42,6 +53,10 @@ version = "0.1.0"
 
 [[package]]
 name = "udin-ubp"
+version = "0.1.0"
+
+[[package]]
+name = "udin-udinsys"
 version = "0.1.0"
 
 [[package]]

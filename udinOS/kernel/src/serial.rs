@@ -66,6 +66,16 @@ pub fn write_raw(s: &str) {
     }
 }
 
+pub fn write_bytes(bytes: &[u8]) {
+    let wait_for_transmitter = UART_READY.load(Ordering::Acquire);
+    for byte in bytes.iter().copied() {
+        if byte == b'\n' {
+            transmit_raw_byte(b'\r', wait_for_transmitter);
+        }
+        transmit_raw_byte(byte, wait_for_transmitter);
+    }
+}
+
 fn transmit_raw_byte(value: u8, wait_for_transmitter: bool) {
     if wait_for_transmitter {
         write_byte(COM1, value);
