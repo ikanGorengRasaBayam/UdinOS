@@ -105,6 +105,8 @@ enum ThreadEntry {
 struct ProcessEntry {
     control_block: ProcessControlBlock<MAX_THREADS>,
     address_space: Option<AddressSpace>,
+    syscall_user_rsp: u64,
+    parent: Option<ProcessId>,
     join_waiters: WaitQueueState<MAX_THREADS>,
     joiner: Option<ThreadId>,
     descriptors: DescriptorTable,
@@ -114,17 +116,21 @@ impl ProcessEntry {
     fn new(id: ProcessId, address_space: AddressSpace) -> Self {
         let mut descriptors = DescriptorTable::new();
         descriptors.initialize_standard();
-        Self::new_with_descriptors(id, address_space, descriptors)
+        Self::new_with_descriptors(id, address_space, descriptors, 0, None)
     }
 
     fn new_with_descriptors(
         id: ProcessId,
         address_space: AddressSpace,
         descriptors: DescriptorTable,
+        syscall_user_rsp: u64,
+        parent: Option<ProcessId>,
     ) -> Self {
         Self {
             control_block: ProcessControlBlock::new(id),
             address_space: Some(address_space),
+            syscall_user_rsp,
+            parent,
             join_waiters: WaitQueueState::new(),
             joiner: None,
             descriptors,
@@ -286,9 +292,12 @@ static USER_PROBE_FAILED: AtomicBool = AtomicBool::new(false);
 static USER_PROBE_EXIT_CODE: AtomicU64 = AtomicU64::new(u64::MAX);
 static USER_FAULT_EXIT_CODE: AtomicU64 = AtomicU64::new(u64::MAX);
 static USER_MMAP_EXIT_CODE: AtomicU64 = AtomicU64::new(u64::MAX);
+static USER_VFS_EXIT_CODE: AtomicU64 = AtomicU64::new(u64::MAX);
 static USER_PIPE_READER_PROCESS_ID: AtomicU64 = AtomicU64::new(u64::MAX);
 static USER_PIPE_WRITER_PROCESS_ID: AtomicU64 = AtomicU64::new(u64::MAX);
 static USER_PIPE_PROBE_FAILED: AtomicBool = AtomicBool::new(false);
+static INIT_PROCESS_ID: AtomicU64 = AtomicU64::new(u64::MAX);
+static USER_SHELL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 pub(crate) struct WaitQueue {
     waiters: InterruptSpinLock<WaitQueueState<MAX_THREADS>>,
@@ -312,6 +321,21 @@ impl WaitQueue {
 
     pub(crate) fn wait(&self) {
         schedule_next(ScheduleAction::Wait(self));
+    }
+
+    pub(crate) fn wait_while(&self, condition: impl FnOnce() -> bool) {
+        let interrupts_were_enabled = disable_interrupts();
+        let waiters = self.waiters.lock();
+        if !condition() {
+            drop(waiters);
+            restore_interrupts(interrupts_were_enabled);
+            return;
+        }
+        schedule_next_with_waiters(
+            ScheduleAction::Wait(self),
+            Some(waiters),
+            interrupts_were_enabled,
+        );
     }
 
     pub(crate) fn wake_one(&self) -> bool {
@@ -454,14 +478,87 @@ pub(crate) fn spawn_process(entry: fn()) -> Result<ProcessId, &'static str> {
 pub(crate) fn spawn_elf_user_process(
     image: crate::elf::LoadedUserImage,
 ) -> Result<ProcessId, &'static str> {
+    let descriptors = current_process_id()
+        .and_then(inherited_standard_descriptors)
+        .unwrap_or_else(|| {
+            let mut descriptors = DescriptorTable::new();
+            descriptors.initialize_standard();
+            descriptors
+        });
+    spawn_elf_user_process_with_descriptors(image, descriptors)
+}
+
+pub(crate) fn spawn_elf_user_process_with_descriptors(
+    image: crate::elf::LoadedUserImage,
+    descriptors: DescriptorTable,
+) -> Result<ProcessId, &'static str> {
     spawn_process_with_address_space(
         ThreadEntry::User {
             entry: image.entry,
             stack_top: image.stack_top,
         },
         AddressSpace::User(image.address_space),
-        None,
+        Some(descriptors),
     )
+}
+
+pub(crate) fn discard_loaded_user_image(image: crate::elf::LoadedUserImage) {
+    discard_address_space(AddressSpace::User(image.address_space));
+}
+
+fn inherited_standard_descriptors(process_id: ProcessId) -> Option<DescriptorTable> {
+    let scheduler = SCHEDULER.lock();
+    scheduler
+        .processes
+        .get(process_id.slot())?
+        .as_ref()
+        .filter(|process| process.control_block.lifecycle().id() == process_id)
+        .map(|process| process.descriptors.inherit_standard())
+}
+
+pub(crate) fn spawn_elf_from_vfs(
+    path: &str,
+    argv: &[alloc::string::String],
+    envp: &[alloc::string::String],
+) -> Result<ProcessId, &'static str> {
+    let image = crate::elf::load_from_vfs(path, argv, envp).map_err(|error| error.description())?;
+    spawn_elf_user_process(image)
+}
+
+pub(crate) fn launch_init() -> Result<ProcessId, &'static str> {
+    let argv = alloc::vec![alloc::string::String::from("/sbin/init")];
+    let envp = alloc::vec![alloc::string::String::from("PATH=/bin:/sbin")];
+    let process_id = spawn_elf_from_vfs("/sbin/init", &argv, &envp)?;
+    INIT_PROCESS_ID.store(process_id.as_u64(), Ordering::Release);
+    if spawn_kernel_thread(init_supervisor).is_err() {
+        let _ = join_process(process_id);
+        return Err("could not create the PID 1 supervisor thread");
+    }
+    Ok(process_id)
+}
+
+fn init_supervisor() {
+    let raw = INIT_PROCESS_ID.load(Ordering::Acquire);
+    if raw == u64::MAX {
+        crate::halt();
+    }
+    let process_id = ProcessId::from_u64(raw);
+    let result = join_process(process_id);
+    set_user_shell_active(false);
+    crate::serial::write_raw("UdinOS: udin-init (PID 1) exited unexpectedly: ");
+    match result {
+        Ok(code) => crate::write_decimal(code as i64 as u64),
+        Err(_) => crate::serial::write_raw("wait/reap failed"),
+    }
+    crate::serial::write_raw("; entering diagnostic fallback\n");
+    if !crate::vfs::queue_console_output(
+        "UdinOS: udin-init exited unexpectedly; kernel diagnostic fallback is active\n",
+    ) {
+        crate::serial::write_raw("UdinOS: framebuffer diagnostic queue full\n");
+    }
+    loop {
+        sleep_ms(1000);
+    }
 }
 
 pub(crate) fn spawn_elf_user_process_with_pipe_reader(
@@ -499,6 +596,11 @@ fn spawn_process_with_address_space(
         discard_address_space(address_space);
         return Err("processes are currently restricted to the BSP");
     }
+    let syscall_user_rsp = match entry {
+        ThreadEntry::Kernel(_) => 0,
+        ThreadEntry::User { stack_top, .. } => stack_top,
+    };
+    let parent = current_process_id();
     let stack = match KernelStack::allocate() {
         Ok(stack) => stack,
         Err(error) => {
@@ -573,10 +675,19 @@ fn spawn_process_with_address_space(
         return Err(runqueue_error(error));
     }
     let mut process = match descriptors {
-        Some(descriptors) => {
-            ProcessEntry::new_with_descriptors(process_id, address_space, descriptors)
+        Some(descriptors) => ProcessEntry::new_with_descriptors(
+            process_id,
+            address_space,
+            descriptors,
+            syscall_user_rsp,
+            parent,
+        ),
+        None => {
+            let mut process = ProcessEntry::new(process_id, address_space);
+            process.syscall_user_rsp = syscall_user_rsp;
+            process.parent = parent;
+            process
         }
-        None => ProcessEntry::new(process_id, address_space),
     };
     process
         .control_block
@@ -665,6 +776,25 @@ pub(crate) fn current_process_id() -> Option<ProcessId> {
             thread.lifecycle.id() == current_id && thread.lifecycle.state() == ThreadState::Running
         })
         .map(|thread| thread.process_id)
+}
+
+pub(crate) fn current_parent_process_id() -> Option<ProcessId> {
+    let process_id = current_process_id()?;
+    let scheduler = SCHEDULER.lock();
+    scheduler
+        .processes
+        .get(process_id.slot())?
+        .as_ref()
+        .filter(|process| process.control_block.lifecycle().id() == process_id)
+        .and_then(|process| process.parent)
+}
+
+pub(crate) fn set_user_shell_active(active: bool) {
+    USER_SHELL_ACTIVE.store(active, Ordering::Release);
+}
+
+pub(crate) fn user_shell_active() -> bool {
+    USER_SHELL_ACTIVE.load(Ordering::Acquire)
 }
 
 pub(crate) fn process_address_space_root(process_id: ProcessId) -> Option<u64> {
@@ -762,6 +892,35 @@ pub(crate) fn allocate_current_descriptors(
     result
 }
 
+pub(crate) fn allocate_current_descriptor(descriptor: Descriptor) -> Result<u64, DescriptorError> {
+    let Some(process_id) = current_process_id() else {
+        return Err(DescriptorError::InvalidDescriptor);
+    };
+    let mut scheduler = SCHEDULER.lock();
+    scheduler.processes[process_id.slot()]
+        .as_mut()
+        .filter(|process| process.control_block.lifecycle().id() == process_id)
+        .ok_or(DescriptorError::InvalidDescriptor)?
+        .descriptors
+        .allocate(descriptor)
+}
+
+pub(crate) fn replace_current_descriptor(
+    descriptor: u64,
+    value: Descriptor,
+) -> Result<Descriptor, DescriptorError> {
+    let Some(process_id) = current_process_id() else {
+        return Err(DescriptorError::InvalidDescriptor);
+    };
+    let mut scheduler = SCHEDULER.lock();
+    scheduler.processes[process_id.slot()]
+        .as_mut()
+        .filter(|process| process.control_block.lifecycle().id() == process_id)
+        .ok_or(DescriptorError::InvalidDescriptor)?
+        .descriptors
+        .replace(descriptor, value)
+}
+
 pub(crate) fn close_current_descriptor(descriptor: u64) -> Result<Descriptor, DescriptorError> {
     let Some(process_id) = current_process_id() else {
         return Err(DescriptorError::InvalidDescriptor);
@@ -854,6 +1013,92 @@ pub(crate) fn join_process(process_id: ProcessId) -> Result<i32, &'static str> {
             return Ok(exit_code);
         }
         schedule_next(ScheduleAction::Join(process_id));
+    }
+}
+
+pub(crate) enum WaitAnyError {
+    NoChildren,
+    Scheduler,
+}
+
+pub(crate) fn reap_any_child() -> Result<Option<(ProcessId, i32)>, WaitAnyError> {
+    if arch::logical_cpu_id() != Some(0) {
+        return Err(WaitAnyError::Scheduler);
+    }
+    let Some(current_raw) = arch::percpu::current_thread_id() else {
+        return Err(WaitAnyError::Scheduler);
+    };
+    let current_id = ThreadId::from_u64(current_raw);
+    if arch::percpu::idle_thread_id() == Some(current_raw) {
+        return Err(WaitAnyError::Scheduler);
+    }
+    let Some(parent_id) = current_process_id() else {
+        return Err(WaitAnyError::Scheduler);
+    };
+
+    let interrupts_were_enabled = disable_interrupts();
+    let result = {
+        let mut scheduler = SCHEDULER.lock();
+        let current = scheduler.threads[current_id.slot()]
+            .as_ref()
+            .filter(|thread| {
+                thread.lifecycle.id() == current_id
+                    && thread.lifecycle.state() == ThreadState::Running
+                    && thread.process_id == parent_id
+            });
+        if current.is_none() {
+            drop(scheduler);
+            restore_interrupts(interrupts_were_enabled);
+            return Err(WaitAnyError::Scheduler);
+        }
+
+        let mut has_children = false;
+        let mut zombie = None;
+        for process in scheduler.processes.iter().flatten() {
+            if process.parent != Some(parent_id)
+                || process.control_block.lifecycle().id() == parent_id
+            {
+                continue;
+            }
+            has_children = true;
+            if process.control_block.lifecycle().state() == ProcessState::Zombie
+                && process.joiner.is_none()
+            {
+                zombie = Some((
+                    process.control_block.lifecycle().id(),
+                    process.control_block.lifecycle().exit_code(),
+                ));
+                break;
+            }
+        }
+
+        if let Some((child_id, exit_code)) = zombie {
+            let Some(child) = scheduler.processes[child_id.slot()].as_mut() else {
+                drop(scheduler);
+                restore_interrupts(interrupts_were_enabled);
+                return Err(WaitAnyError::Scheduler);
+            };
+            child
+                .control_block
+                .mark_terminated()
+                .unwrap_or_else(|_| scheduler_fatal("zombie child failed to terminate"));
+            scheduler.processes[child_id.slot()] = None;
+            scheduler
+                .process_slots
+                .release(child_id)
+                .unwrap_or_else(|error| scheduler_fatal(slot_error(error)));
+            (Some((child_id, exit_code)), true)
+        } else if has_children {
+            (None, true)
+        } else {
+            (None, false)
+        }
+    };
+    restore_interrupts(interrupts_were_enabled);
+    match result {
+        (Some(child), _) => Ok(Some(child)),
+        (None, true) => Ok(None),
+        (None, false) => Err(WaitAnyError::NoChildren),
     }
 }
 
@@ -1039,16 +1284,23 @@ pub(crate) fn abort_panicking_thread() -> Result<(), &'static str> {
 
 fn schedule_next(action: ScheduleAction<'_>) {
     let interrupts_were_enabled = disable_interrupts();
+    let waiters = match action {
+        ScheduleAction::Wait(wait_queue) => Some(wait_queue.waiters.lock()),
+        _ => None,
+    };
+    schedule_next_with_waiters(action, waiters, interrupts_were_enabled);
+}
+
+fn schedule_next_with_waiters(
+    action: ScheduleAction<'_>,
+    mut waiters: Option<crate::sync::InterruptSpinLockGuard<'_, WaitQueueState<MAX_THREADS>>>,
+    interrupts_were_enabled: bool,
+) {
     let Some(current_raw) = arch::percpu::current_thread_id() else {
         scheduler_fatal("current CPU has no scheduler thread");
     };
     let current_id = ThreadId::from_u64(current_raw);
-    let mut waiters = match action {
-        ScheduleAction::Wait(wait_queue) => Some(wait_queue.waiters.lock()),
-        _ => None,
-    };
-
-    let (previous_rsp, next_rsp, next_top, next_root) = {
+    let (previous_rsp, next_rsp, next_top, next_root, next_user_rsp) = {
         let mut scheduler = SCHEDULER.lock();
         if !scheduler.initialized {
             drop(scheduler);
@@ -1090,13 +1342,33 @@ fn schedule_next(action: ScheduleAction<'_>) {
             drop(scheduler);
             scheduler_fatal("current thread lifecycle is inconsistent");
         }
+        let current_process_id = current.process_id;
+        let current_is_idle = current.idle;
+        let current_user_process = scheduler
+            .processes
+            .get(current_process_id.slot())
+            .and_then(Option::as_ref)
+            .filter(|process| process.control_block.lifecycle().id() == current_process_id)
+            .is_some_and(|process| {
+                matches!(process.address_space.as_ref(), Some(AddressSpace::User(_)))
+            });
+        if current_user_process {
+            if let Some(process) = scheduler
+                .processes
+                .get_mut(current_process_id.slot())
+                .and_then(Option::as_mut)
+                .filter(|process| process.control_block.lifecycle().id() == current_process_id)
+            {
+                process.syscall_user_rsp = arch::percpu::syscall_user_rsp();
+            }
+        }
         if matches!(
             action,
             ScheduleAction::Exit(_)
                 | ScheduleAction::Sleep(_)
                 | ScheduleAction::Wait(_)
                 | ScheduleAction::Join(_)
-        ) && current.idle
+        ) && current_is_idle
         {
             drop(scheduler);
             scheduler_fatal("idle thread cannot block or terminate");
@@ -1259,14 +1531,18 @@ fn schedule_next(action: ScheduleAction<'_>) {
         let next_rsp = next.saved_rsp;
         let next_top = next.stack.top();
         let next_process_id = next.process_id;
-        let next_root = scheduler.processes[next_process_id.slot()]
+        let next_process = scheduler.processes[next_process_id.slot()]
             .as_ref()
-            .filter(|process| process.control_block.lifecycle().id() == next_process_id)
-            .and_then(ProcessEntry::address_space_root);
-        let Some(next_root) = next_root else {
+            .filter(|process| process.control_block.lifecycle().id() == next_process_id);
+        let Some(next_process) = next_process else {
             drop(scheduler);
             scheduler_fatal("next thread's process has no live address space");
         };
+        let Some(next_root) = next_process.address_space_root() else {
+            drop(scheduler);
+            scheduler_fatal("next thread's process has no live address space");
+        };
+        let next_user_rsp = next_process.syscall_user_rsp;
         if next_rsp == 0 || next_top == 0 {
             drop(scheduler);
             scheduler_fatal("next thread has an invalid stack context");
@@ -1275,12 +1551,15 @@ fn schedule_next(action: ScheduleAction<'_>) {
             drop(scheduler);
             scheduler_fatal("could not update the current CPU-local thread ID");
         }
-        (previous_rsp, next_rsp, next_top, next_root)
+        (previous_rsp, next_rsp, next_top, next_root, next_user_rsp)
     };
     drop(waiters);
 
     if !arch::set_current_rsp0(next_top) {
         scheduler_fatal("could not update the current CPU's TSS RSP0");
+    }
+    if !arch::percpu::set_syscall_user_rsp(next_user_rsp) {
+        scheduler_fatal("could not restore the next thread's saved user RSP");
     }
     if crate::memory::paging::active_root() != next_root {
         // SAFETY: The selected process owns a live root with shared kernel
@@ -1397,6 +1676,27 @@ fn finish_process_reaping(process_id: ProcessId) {
             .control_block
             .mark_zombie()
             .unwrap_or_else(|_| scheduler_fatal("process could not enter zombie state"));
+    }
+    let init_raw = INIT_PROCESS_ID.load(Ordering::Acquire);
+    let reaper = if init_raw != u64::MAX && init_raw != process_id.as_u64() {
+        let init_id = ProcessId::from_u64(init_raw);
+        scheduler.processes[init_id.slot()]
+            .as_ref()
+            .filter(|init| {
+                init.control_block.lifecycle().id() == init_id
+                    && init.control_block.lifecycle().state() != ProcessState::Zombie
+            })
+            .map(|_| init_id)
+            .or(scheduler.kernel_process_id)
+    } else {
+        scheduler.kernel_process_id
+    };
+    if let Some(reaper) = reaper {
+        for child in scheduler.processes.iter_mut().flatten() {
+            if child.parent == Some(process_id) {
+                child.parent = Some(reaper);
+            }
+        }
     }
     let mut woken = false;
     loop {
@@ -1765,6 +2065,7 @@ pub(crate) fn run_user_boot_probe() -> Result<(), &'static str> {
     USER_PROBE_EXIT_CODE.store(u64::MAX, Ordering::Relaxed);
     USER_FAULT_EXIT_CODE.store(u64::MAX, Ordering::Relaxed);
     USER_MMAP_EXIT_CODE.store(u64::MAX, Ordering::Relaxed);
+    USER_VFS_EXIT_CODE.store(u64::MAX, Ordering::Relaxed);
     USER_PIPE_READER_PROCESS_ID.store(u64::MAX, Ordering::Relaxed);
     USER_PIPE_WRITER_PROCESS_ID.store(u64::MAX, Ordering::Relaxed);
     USER_PIPE_PROBE_FAILED.store(false, Ordering::Relaxed);
@@ -1816,6 +2117,7 @@ pub(crate) fn run_user_boot_probe() -> Result<(), &'static str> {
             != udin_udinsys::USER_PAGE_FAULT_EXIT_CODE as i64 as u64
         || USER_MMAP_EXIT_CODE.load(Ordering::Acquire)
             != udin_udinsys::USER_PAGE_FAULT_EXIT_CODE as i64 as u64
+        || USER_VFS_EXIT_CODE.load(Ordering::Acquire) != 0
         || USER_PIPE_PROBE_FAILED.load(Ordering::Acquire)
     {
         return Err("Ring 3 syscall probe failed or timed out");
@@ -1915,8 +2217,12 @@ fn user_probe_coordinator() {
             return;
         }
     };
+    crate::serial::write_raw("Ring 3 mmap probe: child spawned; waiting for termination\n");
     match join_process(mmap_process) {
-        Ok(exit_code) => USER_MMAP_EXIT_CODE.store(exit_code as i64 as u64, Ordering::Release),
+        Ok(exit_code) => {
+            crate::serial::write_raw("Ring 3 mmap probe: child reaped\n");
+            USER_MMAP_EXIT_CODE.store(exit_code as i64 as u64, Ordering::Release)
+        }
         Err(_) => USER_PROBE_FAILED.store(true, Ordering::Release),
     }
 
@@ -1936,12 +2242,14 @@ fn user_probe_coordinator() {
             return;
         }
     };
+    crate::serial::write_raw("Ring 3 pipe probe: writer spawned\n");
     USER_PIPE_WRITER_PROCESS_ID.store(writer_process.as_u64(), Ordering::Release);
     if spawn_kernel_thread(pipe_reader_probe_coordinator).is_err() {
         USER_PROBE_FAILED.store(true, Ordering::Release);
         USER_PROBE_DONE.store(true, Ordering::Release);
         return;
     }
+    crate::serial::write_raw("Ring 3 pipe probe: reader coordinator started\n");
     let deadline = crate::time::monotonic_snapshot()
         .pit_ticks
         .saturating_add(USER_PROBE_TIMEOUT_TICKS);
@@ -1951,12 +2259,52 @@ fn user_probe_coordinator() {
         yield_now();
     }
     let reader_process = ProcessId::from_u64(USER_PIPE_READER_PROCESS_ID.load(Ordering::Acquire));
+    crate::serial::write_raw("Ring 3 pipe probe: reader process published\n");
     if USER_PIPE_PROBE_FAILED.load(Ordering::Acquire)
         || reader_process.as_u64() == u64::MAX
         || join_process(reader_process) != Ok(0)
     {
         USER_PROBE_FAILED.store(true, Ordering::Release);
     }
+    crate::serial::write_raw("Ring 3 pipe probe: reader join completed\n");
+
+    let vfs_image = match crate::elf::load(&crate::elf::test_images::vfs()) {
+        Ok(image) => image,
+        Err(_) => {
+            USER_PROBE_FAILED.store(true, Ordering::Release);
+            USER_PROBE_DONE.store(true, Ordering::Release);
+            return;
+        }
+    };
+    let vfs_process = match spawn_elf_user_process(vfs_image) {
+        Ok(process_id) => process_id,
+        Err(_) => {
+            USER_PROBE_FAILED.store(true, Ordering::Release);
+            USER_PROBE_DONE.store(true, Ordering::Release);
+            return;
+        }
+    };
+    crate::serial::write_raw("Ring 3 VFS probe: process spawned\n");
+    match join_process(vfs_process) {
+        Ok(exit_code) => {
+            crate::serial::write_raw("Ring 3 VFS probe: child reaped\n");
+            USER_VFS_EXIT_CODE.store(exit_code as i64 as u64, Ordering::Release)
+        }
+        Err(_) => USER_PROBE_FAILED.store(true, Ordering::Release),
+    }
+    crate::serial::write_raw("Ring 3 VFS probe: cleanup starting\n");
+    if crate::vfs::stat("/udinfs_probe/vfs.bin").is_ok() {
+        if crate::vfs::unlink("/udinfs_probe/vfs.bin").is_err() {
+            USER_PROBE_FAILED.store(true, Ordering::Release);
+        }
+    }
+    if crate::vfs::rmdir("/udinfs_probe").is_err() {
+        USER_PROBE_FAILED.store(true, Ordering::Release);
+    }
+    if crate::vfs::check_consistency().is_err() {
+        USER_PROBE_FAILED.store(true, Ordering::Release);
+    }
+    crate::serial::write_raw("Ring 3 VFS probe: consistency check finished\n");
     USER_PROBE_DONE.store(true, Ordering::Release);
 }
 

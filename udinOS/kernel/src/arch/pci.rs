@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Udin OS Contributors
 
+use crate::sync::InterruptSpinLock;
 use udin_pci::{decode_memory_bar, MemoryBar};
 
 const CONFIG_ADDRESS: u16 = 0x0cf8;
@@ -8,6 +9,47 @@ const CONFIG_DATA: u16 = 0x0cfc;
 const MAX_BUSES: usize = 256;
 const MAX_BARS: usize = 6;
 const PAGE_SIZE: u64 = 4096;
+const PCI_VENDOR_VIRTIO: u16 = 0x1af4;
+const PCI_DEVICE_VIRTIO_BLK_TRANSITIONAL: u16 = 0x1001;
+const PCI_DEVICE_VIRTIO_BLK_MODERN: u16 = 0x1042;
+const PCI_CAPABILITY_VENDOR_SPECIFIC: u8 = 0x09;
+const VIRTIO_PCI_CAP_COMMON_CFG: u8 = 1;
+const VIRTIO_PCI_CAP_NOTIFY_CFG: u8 = 2;
+const VIRTIO_PCI_CAP_DEVICE_CFG: u8 = 4;
+
+#[derive(Clone, Copy)]
+pub(crate) struct PciBdf {
+    pub(crate) bus: u8,
+    pub(crate) device: u8,
+    pub(crate) function: u8,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct VirtioPciRegion {
+    pub(crate) virtual_address: u64,
+    pub(crate) length: u32,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct VirtioBlkPciInfo {
+    pub(crate) bdf: PciBdf,
+    pub(crate) device_id: u16,
+    pub(crate) common: VirtioPciRegion,
+    pub(crate) notify: VirtioPciRegion,
+    pub(crate) device_config: VirtioPciRegion,
+    pub(crate) notify_multiplier: u32,
+}
+
+static VIRTIO_BLK_INFO: InterruptSpinLock<Option<VirtioBlkPciInfo>> = InterruptSpinLock::new(None);
+
+pub(crate) fn virtio_blk_info() -> Option<VirtioBlkPciInfo> {
+    *VIRTIO_BLK_INFO.lock()
+}
+
+pub(crate) fn enable_memory_and_bus_master(bdf: PciBdf) {
+    let command = read_config_word(bdf.bus, bdf.device, bdf.function, 0x04);
+    write_config_word(bdf.bus, bdf.device, bdf.function, 0x04, command | 0x0006);
+}
 
 struct ScanSummary {
     functions: u32,
@@ -26,6 +68,12 @@ struct ScanSummary {
     write_combining_bars: u32,
     skipped_bars: u32,
     framebuffer_wc_blocked: bool,
+}
+
+#[derive(Clone, Copy)]
+struct MappedBar {
+    physical: MemoryBar,
+    virtual_base: u64,
 }
 
 /// # Safety
@@ -236,7 +284,7 @@ fn scan_function(
         2 => 1,
         _ => 0,
     };
-    probe_and_map_bars(
+    let bars = probe_and_map_bars(
         bus,
         device,
         function,
@@ -245,7 +293,40 @@ fn scan_function(
         summary,
         memory_map,
         framebuffer_range,
-    )
+    )?;
+    let identity = read_config(bus, device, function, 0);
+    let vendor_id = identity as u16;
+    let device_id = (identity >> 16) as u16;
+    if vendor_id == PCI_VENDOR_VIRTIO
+        && matches!(
+            device_id,
+            PCI_DEVICE_VIRTIO_BLK_TRANSITIONAL | PCI_DEVICE_VIRTIO_BLK_MODERN
+        )
+    {
+        let bdf = PciBdf {
+            bus,
+            device,
+            function,
+        };
+        match virtio_blk_capabilities(bdf, device_id, &bars) {
+            Ok(Some(info)) => {
+                let mut slot = VIRTIO_BLK_INFO.lock();
+                if slot.is_none() {
+                    *slot = Some(info);
+                }
+            }
+            Ok(None) => {
+                crate::serial::write_raw("Virtio block device has no modern PCI capabilities\n");
+            }
+            Err(_) if device_id == PCI_DEVICE_VIRTIO_BLK_TRANSITIONAL => {
+                crate::serial::write_raw(
+                    "Virtio transitional block device lacks modern transport capabilities\n",
+                );
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 fn load_mcfg_table(rsdp_address: u64) -> Option<udin_pci::McfgTable> {
@@ -634,11 +715,12 @@ fn probe_and_map_bars(
     summary: &mut ScanSummary,
     memory_map: &[udin_ubp::MemoryMapEntry],
     framebuffer_range: Option<(u64, u64)>,
-) -> Result<(), &'static str> {
+) -> Result<[Option<MappedBar>; MAX_BARS], &'static str> {
     let command = read_config_word(bus, device, function, 0x04);
     write_config_word(bus, device, function, 0x04, command & !0x3);
 
     let mut ranges: [Option<(u8, MemoryBar)>; MAX_BARS] = [None; MAX_BARS];
+    let mut bars = [None; MAX_BARS];
     let mut range_count = 0;
     let mut restore_failed = false;
     let mut index = 0;
@@ -729,42 +811,49 @@ fn probe_and_map_bars(
         }
         match page_range(*bar) {
             Some((start, length)) => {
-                // SAFETY: PCI configuration has established an assigned memory
-                // BAR range; setup is single-core with interrupts disabled.
-                if unsafe { crate::memory::paging::set_mmio_range(start, length) }.is_err() {
-                    crate::serial::write_raw("PCI BAR UC mapping failed at ");
-                    write_bdf(bus, device, function);
-                    crate::serial::write_raw(" BAR");
-                    crate::write_decimal(u64::from(*bar_index));
-                    crate::serial::write_raw(" base ");
-                    crate::write_hex(bar.base);
-                    crate::serial::write_raw("\n");
-                    return Err("could not establish uncached PCI BAR mapping");
-                }
-                let write_combining = if udin_pci::uefi_advertises_write_combining(*bar, memory_map)
-                {
-                    // SAFETY: The assigned prefetchable BAR owns this range;
-                    // the UEFI map and PAT gate the WC transition.
-                    match unsafe {
-                        crate::memory::paging::try_enable_write_combining_range(
-                            start, length, memory_map,
-                        )
-                    } {
-                        Ok(enabled) => enabled,
-                        Err(_) => {
-                            crate::serial::write_raw("PCI BAR WC mapping failed at ");
-                            write_bdf(bus, device, function);
-                            crate::serial::write_raw(" BAR");
-                            crate::write_decimal(u64::from(*bar_index));
-                            crate::serial::write_raw(" base ");
-                            crate::write_hex(bar.base);
-                            crate::serial::write_raw("\n");
-                            return Err("could not establish write-combining PCI BAR mapping");
-                        }
-                    }
+                let direct_map = crate::memory::paging::physical_to_virtual(start).is_some()
+                    && crate::memory::paging::physical_to_virtual(start + length - 1).is_some();
+                let virtual_base = if direct_map {
+                    // SAFETY: PCI configuration identifies the assigned BAR and
+                    // setup is single-core with interrupts disabled.
+                    unsafe { crate::memory::paging::set_mmio_range(start, length) }
+                        .map_err(|_| "could not establish uncached PCI BAR mapping")?;
+                    crate::memory::paging::physical_to_virtual(start)
+                        .ok_or("PCI BAR direct-map alias is unavailable")?
                 } else {
-                    false
+                    // SAFETY: PCI configuration identifies an assigned reserved
+                    // BAR above the direct-map limit; APs have not started.
+                    unsafe { crate::memory::paging::map_mmio_alias(start, length) }
+                        .map_err(|_| "could not establish a high PCI BAR alias")?
                 };
+                bars[usize::from(*bar_index)] = Some(MappedBar {
+                    physical: *bar,
+                    virtual_base,
+                });
+                let write_combining =
+                    if direct_map && udin_pci::uefi_advertises_write_combining(*bar, memory_map) {
+                        // SAFETY: The assigned prefetchable BAR owns this range;
+                        // the UEFI map and PAT gate the WC transition.
+                        match unsafe {
+                            crate::memory::paging::try_enable_write_combining_range(
+                                start, length, memory_map,
+                            )
+                        } {
+                            Ok(enabled) => enabled,
+                            Err(_) => {
+                                crate::serial::write_raw("PCI BAR WC mapping failed at ");
+                                write_bdf(bus, device, function);
+                                crate::serial::write_raw(" BAR");
+                                crate::write_decimal(u64::from(*bar_index));
+                                crate::serial::write_raw(" base ");
+                                crate::write_hex(bar.base);
+                                crate::serial::write_raw("\n");
+                                return Err("could not establish write-combining PCI BAR mapping");
+                            }
+                        }
+                    } else {
+                        false
+                    };
                 if write_combining {
                     summary.write_combining_bars = summary.write_combining_bars.saturating_add(1);
                 } else {
@@ -784,16 +873,117 @@ fn probe_and_map_bars(
             None => summary.skipped_bars = summary.skipped_bars.saturating_add(1),
         }
     }
-    Ok(())
+    Ok(bars)
+}
+
+fn virtio_blk_capabilities(
+    bdf: PciBdf,
+    device_id: u16,
+    bars: &[Option<MappedBar>; MAX_BARS],
+) -> Result<Option<VirtioBlkPciInfo>, &'static str> {
+    let header_type = (read_config(bdf.bus, bdf.device, bdf.function, 0x0c) >> 16) as u8 & 0x7f;
+    let pointer_register = match header_type {
+        0 | 1 => 0x34,
+        2 => 0x14,
+        _ => return Ok(None),
+    };
+    let status = read_config_word(bdf.bus, bdf.device, bdf.function, 0x06);
+    if status & (1 << 4) == 0 {
+        return Ok(None);
+    }
+    let mut pointer = read_config(bdf.bus, bdf.device, bdf.function, pointer_register) as u8;
+    let mut visited = [false; 48];
+    let mut common = None;
+    let mut notify = None;
+    let mut device_config = None;
+    let mut notify_multiplier = None;
+    while pointer != 0 {
+        if !(0x40..=0xfc).contains(&pointer) || pointer & 3 != 0 {
+            return Err("Virtio PCI capability pointer is invalid");
+        }
+        let slot = usize::from((pointer - 0x40) / 4);
+        if visited[slot] {
+            return Err("Virtio PCI capability chain contains a cycle");
+        }
+        visited[slot] = true;
+        let capability = read_config(bdf.bus, bdf.device, bdf.function, pointer);
+        let capability_id = capability as u8;
+        let next = (capability >> 8) as u8;
+        let capability_len = ((capability >> 16) & 0xff) as u8;
+        let capability_type = (capability >> 24) as u8;
+        if capability_id == PCI_CAPABILITY_VENDOR_SPECIFIC {
+            if !matches!(
+                capability_type,
+                VIRTIO_PCI_CAP_COMMON_CFG | VIRTIO_PCI_CAP_NOTIFY_CFG | VIRTIO_PCI_CAP_DEVICE_CFG
+            ) {
+                pointer = next;
+                continue;
+            }
+            if capability_len < 16 || u16::from(pointer) + u16::from(capability_len) > 0x100 {
+                return Err("Virtio PCI vendor capability is too short");
+            }
+            let region_info = read_config(bdf.bus, bdf.device, bdf.function, pointer + 4);
+            let bar_index = region_info as u8 as usize;
+            let region_offset =
+                u64::from(read_config(bdf.bus, bdf.device, bdf.function, pointer + 8));
+            let region_length = read_config(bdf.bus, bdf.device, bdf.function, pointer + 12);
+            let mapped_bar = bars
+                .get(bar_index)
+                .copied()
+                .flatten()
+                .ok_or("Virtio PCI capability refers to an unmapped BAR")?;
+            let bar = mapped_bar.physical;
+            let region_end = region_offset
+                .checked_add(u64::from(region_length))
+                .ok_or("Virtio PCI capability range overflows")?;
+            if region_length == 0 || region_end > bar.size {
+                return Err("Virtio PCI capability exceeds its BAR");
+            }
+            let virtual_address = mapped_bar
+                .virtual_base
+                .checked_add(region_offset)
+                .ok_or("Virtio PCI capability virtual address overflows")?;
+            let region = VirtioPciRegion {
+                virtual_address,
+                length: region_length,
+            };
+            match capability_type {
+                VIRTIO_PCI_CAP_COMMON_CFG => {
+                    if common.replace(region).is_some() {
+                        return Err("Virtio PCI common configuration is duplicated");
+                    }
+                }
+                VIRTIO_PCI_CAP_NOTIFY_CFG => {
+                    if capability_len < 20 || notify.replace(region).is_some() {
+                        return Err("Virtio PCI notify configuration is malformed");
+                    }
+                    notify_multiplier =
+                        Some(read_config(bdf.bus, bdf.device, bdf.function, pointer + 16));
+                }
+                VIRTIO_PCI_CAP_DEVICE_CFG => {
+                    if device_config.replace(region).is_some() {
+                        return Err("Virtio PCI device configuration is duplicated");
+                    }
+                }
+                _ => {}
+            }
+        }
+        pointer = next;
+    }
+    Ok(Some(VirtioBlkPciInfo {
+        bdf,
+        device_id,
+        common: common.ok_or("Virtio PCI common configuration is missing")?,
+        notify: notify.ok_or("Virtio PCI notify configuration is missing")?,
+        device_config: device_config.ok_or("Virtio PCI device configuration is missing")?,
+        notify_multiplier: notify_multiplier.ok_or("Virtio PCI notify multiplier is missing")?,
+    }))
 }
 
 fn page_range(bar: MemoryBar) -> Option<(u64, u64)> {
     let (start, length) = page_aligned_range(bar.base, bar.size)?;
     let rounded_end = start.checked_add(length)?;
-    if rounded_end <= start
-        || crate::memory::paging::physical_to_virtual(start).is_none()
-        || crate::memory::paging::physical_to_virtual(rounded_end - 1).is_none()
-    {
+    if rounded_end <= start || rounded_end > (1 << 52) {
         return None;
     }
     Some((start, length))

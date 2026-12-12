@@ -7,7 +7,7 @@ mod gdt;
 mod idt;
 mod keyboard;
 mod mouse;
-mod pci;
+pub(crate) mod pci;
 pub(crate) mod percpu;
 mod pic;
 mod rtc;

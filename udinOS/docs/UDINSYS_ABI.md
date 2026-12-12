@@ -50,7 +50,7 @@ hardware return frame to restore the prior user flags.
 | Number | Name | Arguments | Result |
 | ---: | --- | --- | --- |
 | 0 | `SYS_EXIT` | `status: i32` in `RDI` | Does not return; terminates the current thread. |
-| 1 | `SYS_WRITE` | `fd`, user buffer, byte length | Bytes written, or negative errno. `fd` 1 and 2 write raw bytes to serial; one call is limited to 4096 bytes. |
+| 1 | `SYS_WRITE` | `fd`, user buffer, byte length | Bytes written, or negative errno. Supports console, pipes, devices, and writable VFS descriptions; one call is limited to 4096 bytes. |
 | 2 | `SYS_YIELD` | — | `0` after the thread is scheduled again. |
 | 3 | `SYS_SLEEP_MS` | milliseconds in `RDI` | `0` after the deadline wakes the thread; PIT resolution is about 10 ms. |
 | 4 | `SYS_GETPID` | — | Generation/slot process ID encoded as `u64`. |
@@ -60,10 +60,47 @@ hardware return frame to restore the prior user flags.
 | 8 | `SYS_READ` | `fd`, buffer, byte length | Bytes read, `0` for EOF, or negative errno. |
 | 9 | `SYS_CLOSE` | `fd` | `0`, or negative errno. |
 | 10 | `SYS_WAITPID` | `pid`, pointer to 32-bit status | Reaped PID, or negative errno. |
+| 11 | `SYS_OPEN` | path pointer, path length, flags, mode | New descriptor, or negative errno. |
+| 12 | `SYS_LSEEK` | `fd`, signed offset, whence | New 64-bit offset, or negative errno. |
+| 13 | `SYS_MKDIR` | path pointer, path length | `0`, or negative errno. |
+| 14 | `SYS_UNLINK` | path pointer, path length | `0`, or negative errno. |
+| 15 | `SYS_STAT` | path pointer, path length, `UdinStat*` | `0`, or negative errno. |
+| 16 | `SYS_SPAWN` | path pointer, path length, `argv` pointer-array, `argc`, `envp` pointer-array, `envc` | Generation-checked child process handle, or negative errno. |
+| 17 | `SYS_GETPPID` | — | Parent process handle. |
+| 18 | `SYS_RMDIR` | path pointer, path length | `0`, or negative errno; removes an empty directory. |
+| 19 | `SYS_READDIR` | directory fd, output buffer, byte length | Bytes written as complete 68-byte records, `0` at end, or negative errno. |
+| 20 | `SYS_UPTIME_MS` | — | Monotonic uptime in milliseconds. |
+| 21 | `SYS_SPAWN_STDIO` | pointer to `SpawnStdioOptions` | Spawn a VFS ELF with explicitly selected standard descriptors, or negative errno. |
 
-Defined errors are `EINVAL=22`, `EFAULT=14`, `ENOMEM=12`, `ENOSYS=38`,
-`EBADF=9`, `EPIPE=32`, and `ENFILE=23`; syscall results carry their negatives.
-Unknown numbers return `-ENOSYS`.
+`SYS_STAT` writes a 24-byte little-endian `UdinStat`:
+`inode:u64, size:u64, mode:u32, file_type:u32` (`1` regular, `2` directory,
+`3` character device). `SYS_LSEEK` uses `SEEK_SET=0`, `SEEK_CUR=1`, and
+`SEEK_END=2`; negative resulting positions and unsupported whence values are
+rejected.
+
+`SYS_OPEN` uses the documented `O_*` values and ignores `mode` until
+permissions are implemented. `SYS_MKDIR` creates a directory and `SYS_UNLINK`
+removes a regular file. Paths are absolute UTF-8 byte sequences; invalid path
+shape returns `-EINVAL`, inaccessible user pointers return `-EFAULT`, and a
+missing path returns `-ENOENT`.
+
+`SpawnStdioOptions` is a 72-byte `repr(C)` structure containing six `u64`
+fields (`path_ptr`, `path_len`, `argv_ptr`, `argc`, `envp_ptr`, `envc`) followed
+by `stdio_fds: [i64; 3]`. For each child standard descriptor, `-1` selects and
+duplicates the matching parent standard descriptor; a nonnegative value
+selects that parent descriptor. Values below `-1` are rejected. The kernel
+validates the options structure and each nested path/vector/string pointer
+before access, then duplicates selected resources with rollback on failure.
+Duplicated VFS descriptors share one reference-counted open-file description
+and offset; pipe endpoint reference counts are also incremented. Each child
+receives only its three selected standard descriptors, and process exit closes
+the child references.
+
+Defined errors include `EINVAL=22`, `EFAULT=14`, `ENOMEM=12`, `ENOSYS=38`,
+`EBADF=9`, `EPIPE=32`, `ENFILE=23`, `ENOENT=2`, `EEXIST=17`, `EISDIR=21`,
+`ENOTDIR=20`, `ENOSPC=28`, `EROFS=30`, `EACCES=13`, `EBUSY=16`, and
+`EAGAIN=11`, and `ECHILD=10`; syscall results carry their negatives. Unknown
+numbers return `-ENOSYS`.
 `SYS_WRITE` rejects unsupported descriptors or lengths over 4096 with
 `-EINVAL`. User-buffer validation requires a canonical lower-half range and
 present `USER` mappings at every page-table level; writable copies additionally
@@ -90,13 +127,47 @@ mapped; failure rolls back every page and the VMA. `SYS_MUNMAP` requires an
 exact mapped VMA, unmaps every page, frees PMM frames and empty tables, and
 invalidates local translations.
 
-Each process owns 16 descriptors. `0` is null input, `1`/`2` are serial output,
-and pipe endpoints occupy the first free slots. `SYS_PIPE` creates a bounded
-4096-byte ring, `SYS_READ` blocks while empty and writers remain, and
-`SYS_WRITE` blocks while full and readers remain. Closing the final writer
-returns EOF; closing the final reader makes writes return `-EPIPE`.
+Each process owns 16 descriptors. `0` is canonical console input, `1`/`2` are
+serial/console output, and pipe or VFS endpoints occupy the first free slots.
+Pipe descriptors use the bounded 4096-byte ring: `SYS_READ` blocks while empty
+and writers remain, and `SYS_WRITE` blocks while full and readers remain.
+Closing the final writer returns EOF; closing the final reader makes writes
+return `-EPIPE`.
 `SYS_WAITPID` validates a writable 32-bit status pointer and uses the existing
-generation-safe process join/reap path.
+generation-safe process join/reap path. A specific handle can be joined using
+the current kernel policy (a generation-valid non-self process handle; parent
+ownership is not enforced); `pid = u64::MAX` reaps any unclaimed exited child
+belonging to the caller, returning `-EAGAIN` if children exist but none is
+available yet and `-ECHILD` when none remain. Process IDs are generation/slot
+handles, not Unix PIDs.
+
+`SYS_SPAWN` validates the path, argument/environment vector pointers, and each
+string before copying them into a new user stack. It accepts at most 32
+arguments and 32 environment entries, with each string at most 256 bytes.
+It preserves legacy matching inheritance of descriptors 0/1/2.
+`SYS_SPAWN_STDIO` provides explicit descriptor selection for redirection and
+pipelines. `SYS_GETPPID` returns the parent handle. On parent exit, live
+children are reparented to the live init process (or to the kernel process if
+init is exiting).
+
+`SYS_READDIR` requires a directory descriptor and emits fixed 68-byte
+little-endian records: name length at byte 0, file type at byte 1 (`1`
+regular, `2` directory, `3` character device), size at bytes 2..10, and up to
+58 name bytes beginning at byte 10; unused bytes are zero. The open directory
+description tracks its own entry offset. `SYS_RMDIR` removes only empty
+directories. `SYS_UPTIME_MS` reads the monotonic PIT-backed clock.
+
+`SYS_READ` on fd 0 and `/dev/tty` or `/dev/console` waits on the canonical TTY
+queue while no complete line is available; it does not spin. Enter makes the
+line readable, and explicit EOF returns zero.
+
+VFS open descriptions carry generation-checked IDs, mount references, access
+flags, and an independent 64-bit file offset. `O_RDONLY=0`, `O_WRONLY=1`,
+`O_RDWR=2`, `O_CREAT=0x40`, `O_TRUNC=0x200`, and `O_APPEND=0x400`.
+`SYS_CLOSE` synchronizes and releases VFS descriptions and closes pipe ends.
+Process reaping closes every remaining descriptor. Path arguments are explicit
+length byte sequences (1..=256), need not be NUL-terminated, and must be valid
+UTF-8; user pages are validated before the kernel copies them.
 
 ## Ring-3 fault isolation
 
@@ -142,7 +213,9 @@ Host tests cover syscall-number decoding, negative errno values, lower-half
 range edges/overflow, PTE USER/WRITABLE rules, ELF validation, VMA overlap/
 W^X, descriptor allocation, pipe backpressure/EOF/EPIPE, and simulated OOM
 rollback. The QEMU probe loads valid and negative ELF images, exercises
-anonymous `mmap`/`munmap` plus post-unmap fault isolation, and communicates
-between two user processes through pipe/read/write/waitpid. Every process
+anonymous `mmap`/`munmap` plus post-unmap fault isolation, communicates
+between two user processes through pipe/read/write/waitpid, and exercises VFS
+create/write/seek/read/stat, `/dev/zero`, `/dev/null`, `EFAULT`/`ENOENT`, and
+cleanup from Ring 3 followed by a filesystem consistency check. Every process
 returns process/thread/stack/heap/PMM resources to baseline on APIC/NX
 1-vCPU, APIC `-smp 4`, APIC `-smp 8`, PIC/no-NX, and KVM `-smp 4`.

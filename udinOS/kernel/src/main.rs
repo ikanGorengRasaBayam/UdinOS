@@ -24,9 +24,11 @@ pub(crate) mod memory;
 mod scheduler;
 mod serial;
 mod shell;
+pub(crate) mod storage;
 mod sync;
 mod syscall;
 mod time;
+mod vfs;
 
 #[no_mangle]
 #[link_section = ".text._start"]
@@ -115,6 +117,12 @@ fn kmain(boot_info: *const UdinBootInfo) -> ! {
                 halt();
             }
         };
+    if let Err(reason) = storage::virtio_blk::initialize() {
+        serial::write_raw("Udin OS (Rust): Virtio block initialization failed: ");
+        serial::write_raw(reason);
+        serial::write_raw("\n");
+        halt();
+    }
     let framebuffer_wc_enabled = if memory_status.framebuffer_mapped && framebuffer_wc_allowed {
         // SAFETY: The framebuffer was mapped UC during memory initialization;
         // PCI setup is complete and boot remains serialized with interrupts off.
@@ -407,7 +415,14 @@ fn drain_tty_lines(
     loop {
         match tty.pop_line(output) {
             Ok(Some(length)) => match core::str::from_utf8(&output[..length]) {
-                Ok(line) => shell::execute_line(line, framebuffer_console_ready),
+                Ok(line) => {
+                    if !vfs::push_canonical_line(&output[..length]) {
+                        serial::write_raw("TTY canonical input queue full; submitted line unavailable to /dev/tty\n");
+                    }
+                    if !scheduler::user_shell_active() {
+                        shell::execute_line(line, framebuffer_console_ready);
+                    }
+                }
                 Err(_) => serial::write_raw("TTY line submission contains invalid UTF-8\n"),
             },
             Ok(None) => return,
@@ -453,7 +468,7 @@ extern "C" fn idle_on_kernel_stack(framebuffer_console_ready: u64) -> ! {
         halt();
     }
     if sync::verify_lock_hierarchy() {
-        serial::write_raw("Memory lock hierarchy KStack->Heap->VMM->PMM: verified\n");
+        serial::write_raw("Memory lock hierarchy KStack->VFS->TTY->Heap->VMM->PMM: verified\n");
     } else {
         serial::write_raw("Udin OS (Rust): memory lock hierarchy probe failed\n");
         halt();
@@ -470,6 +485,7 @@ fn idle(mut framebuffer_console_ready: bool) -> ! {
     let mut self_ipi_probe_deadline = 0;
     let mut smp_start_reported = false;
     let mut scheduler_probe_reported = false;
+    let mut storage_probe_reported = false;
     loop {
         // SAFETY: CLI prevents interrupt handlers from interleaving serial output.
         unsafe {
@@ -510,6 +526,23 @@ fn idle(mut framebuffer_console_ready: bool) -> ! {
                 serial::write_raw("\n");
                 halt();
             }
+            storage_probe_reported = true;
+            if let Err(reason) = storage::virtio_blk::test_probe() {
+                serial::write_raw("Udin OS (Rust): Virtio storage probe failed: ");
+                serial::write_raw(reason);
+                serial::write_raw("\n");
+                halt();
+            }
+            serial::write_raw(
+                "Virtio block GPT: UdinFS persistence/remount, consistency, and slice bounds verified\n",
+            );
+            if let Err(reason) = vfs::initialize() {
+                serial::write_raw("Udin OS (Rust): VFS initialization failed: ");
+                serial::write_raw(reason);
+                serial::write_raw("\n");
+                halt();
+            }
+            serial::write_raw("VFS: UdinFS root and /dev mounts installed\n");
             if let Err(reason) = scheduler::run_user_boot_probe() {
                 serial::write_raw("Udin OS (Rust): Ring 3 syscall probe failed: ");
                 serial::write_raw(reason);
@@ -525,6 +558,9 @@ fn idle(mut framebuffer_console_ready: bool) -> ! {
             serial::write_raw(
                 "Ring 3 pipe/waitpid: cross-process IPC and process synchronization verified\n",
             );
+            serial::write_raw(
+                "Ring 3 VFS: mkdir/open/write/lseek/read/stat, /dev devices, errno validation, unlink, descriptor cleanup, and consistency verified\n",
+            );
             serial::write_raw("User stack NX: ");
             serial::write_raw(if memory::paging::nx_enabled() {
                 "enforced"
@@ -535,6 +571,47 @@ fn idle(mut framebuffer_console_ready: bool) -> ! {
             serial::write_raw(
                 "Process lifecycle BSP: repeated spawn/preempt/sleep/panic-exit/join cycles reaped all resources\n",
             );
+            match scheduler::launch_init() {
+                Ok(process_id) => {
+                    serial::write_raw("UdinOS: launched /sbin/init as PID 1 (");
+                    write_decimal(process_id.as_u64());
+                    serial::write_raw(")\n");
+                }
+                Err(reason) => {
+                    serial::write_raw("UdinOS: unable to launch /sbin/init: ");
+                    serial::write_raw(reason);
+                    serial::write_raw("; entering diagnostic fallback\n");
+                    if !vfs::queue_console_output(
+                        "UdinOS: unable to launch /sbin/init; kernel diagnostic fallback is active\n",
+                    ) {
+                        serial::write_raw(
+                            "UdinOS: framebuffer diagnostic queue full; fallback message is COM1-only\n",
+                        );
+                    }
+                }
+            }
+        }
+        if scheduler_probe_reported
+            && !storage_probe_reported
+            && storage::virtio_blk::is_initialized()
+        {
+            storage_probe_reported = true;
+            if let Err(reason) = storage::virtio_blk::test_probe() {
+                serial::write_raw("Udin OS (Rust): Virtio storage probe failed: ");
+                serial::write_raw(reason);
+                serial::write_raw("\n");
+                halt();
+            }
+            serial::write_raw(
+                "Virtio block GPT: UdinFS persistence/remount, consistency, and slice bounds verified\n",
+            );
+            if let Err(reason) = vfs::initialize() {
+                serial::write_raw("Udin OS (Rust): VFS initialization failed: ");
+                serial::write_raw(reason);
+                serial::write_raw("\n");
+                halt();
+            }
+            serial::write_raw("VFS: UdinFS root and /dev mounts installed\n");
         }
         if !self_ipi_probe_queued && !self_ipi_probe_reported {
             match arch::queue_self_ipi_probe() {
@@ -605,7 +682,17 @@ fn idle(mut framebuffer_console_ready: bool) -> ! {
                             &mut submitted_line,
                             &mut framebuffer_console_ready,
                         );
-                        echo_console_text(&mut framebuffer_console_ready, "> ");
+                        if !scheduler::user_shell_active() {
+                            echo_console_text(&mut framebuffer_console_ready, "> ");
+                        }
+                    }
+                    LineInputAction::EndOfFile => {
+                        vfs::push_canonical_eof();
+                        if scheduler::user_shell_active() {
+                            echo_console_text(&mut framebuffer_console_ready, "^D\n");
+                        } else {
+                            echo_console_text(&mut framebuffer_console_ready, "^D\n> ");
+                        }
                     }
                     LineInputAction::LineFull => {
                         serial::write_raw("TTY input line full; maximum bytes: ");
@@ -619,6 +706,7 @@ fn idle(mut framebuffer_console_ready: bool) -> ! {
             }
         });
         flush_framebuffer_console(&mut framebuffer_console_ready);
+        vfs::flush_console_output(framebuffer_console_ready);
         arch::drain_mouse();
         serial::drain_rx();
         // SAFETY: STI;HLT atomically re-enables interrupts and sleeps until an IRQ.

@@ -3,6 +3,11 @@
 
 #![no_std]
 
+#[cfg(test)]
+extern crate std;
+
+pub mod bitmap_font;
+
 const DEFAULT_COLOR: u8 = u8::MAX;
 const MAX_CSI_PARAMS: usize = 4;
 
@@ -585,6 +590,7 @@ pub enum LineInputAction {
     Ignored,
     Echo(u8),
     Submitted,
+    EndOfFile,
     LineFull,
     QueueFull,
 }
@@ -625,6 +631,7 @@ impl<const MAX_LINE_BYTES: usize, const QUEUE_LINES: usize>
     pub fn feed(&mut self, byte: u8) -> LineInputAction {
         match byte {
             b'\n' | b'\r' => self.submit_line(),
+            0x04 if self.edit_length == 0 => LineInputAction::EndOfFile,
             0x08 | 0x7f => {
                 if self.edit_length == 0 {
                     return LineInputAction::Ignored;

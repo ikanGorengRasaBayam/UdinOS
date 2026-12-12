@@ -196,6 +196,268 @@ pub(crate) fn pipe_reader(writer_pid: u64) -> Vec<u8> {
     image
 }
 
+pub(crate) fn vfs() -> Vec<u8> {
+    let mut data = Vec::new();
+    let directory = add_data(&mut data, b"/udinfs_probe");
+    let file = add_data(&mut data, b"/udinfs_probe/vfs.bin");
+    let zero = add_data(&mut data, b"/dev/zero");
+    let null = add_data(&mut data, b"/dev/null");
+    let missing = add_data(&mut data, b"/missing_vfs_test");
+    let pattern = add_data(&mut data, b"VFS!");
+    let data_base = 0x0040_1000u64;
+    let mut code = Vec::new();
+    let mut failures = Vec::new();
+
+    mov_eax(&mut code, 13);
+    movabs_rdi(&mut code, data_base + directory.0 as u64);
+    mov_esi(&mut code, directory.1 as u32);
+    syscall(&mut code);
+    check_rax(&mut code, 0, &mut failures);
+
+    mov_eax(&mut code, 11);
+    movabs_rdi(&mut code, data_base + file.0 as u64);
+    mov_esi(&mut code, file.1 as u32);
+    mov_edx(&mut code, 66);
+    mov_r10d(&mut code, 0);
+    syscall(&mut code);
+    code.extend_from_slice(&[0x48, 0x83, 0xf8, 0x03, 0x0f, 0x8c]);
+    failures.push(code.len());
+    code.extend_from_slice(&[0; 4]);
+    code.extend_from_slice(&[0x49, 0x89, 0xc4]);
+
+    mov_eax(&mut code, 1);
+    mov_rdi_r12(&mut code);
+    movabs_rsi(&mut code, data_base + pattern.0 as u64);
+    mov_edx(&mut code, 4);
+    syscall(&mut code);
+    check_rax(&mut code, 4, &mut failures);
+
+    mov_eax(&mut code, 12);
+    mov_rdi_r12(&mut code);
+    mov_esi(&mut code, 0);
+    mov_edx(&mut code, 0);
+    syscall(&mut code);
+    check_rax(&mut code, 0, &mut failures);
+
+    mov_eax(&mut code, 8);
+    mov_rdi_r12(&mut code);
+    movabs_rsi(&mut code, 0x0040_2000);
+    mov_edx(&mut code, 4);
+    syscall(&mut code);
+    check_rax(&mut code, 4, &mut failures);
+    code.extend_from_slice(&[
+        0x81, 0x3c, 0x25, 0x00, 0x20, 0x40, 0x00, b'V', b'F', b'S', b'!',
+    ]);
+    branch_ne_fail(&mut code, &mut failures);
+
+    mov_eax(&mut code, 9);
+    mov_rdi_r12(&mut code);
+    syscall(&mut code);
+    check_rax(&mut code, 0, &mut failures);
+
+    mov_eax(&mut code, 11);
+    movabs_rdi(&mut code, data_base + zero.0 as u64);
+    mov_esi(&mut code, zero.1 as u32);
+    mov_edx(&mut code, 0);
+    mov_r10d(&mut code, 0);
+    syscall(&mut code);
+    code.extend_from_slice(&[0x48, 0x83, 0xf8, 0x03, 0x0f, 0x8c]);
+    failures.push(code.len());
+    code.extend_from_slice(&[0; 4]);
+    code.extend_from_slice(&[0x49, 0x89, 0xc4]);
+
+    mov_eax(&mut code, 8);
+    mov_rdi_r12(&mut code);
+    movabs_rsi(&mut code, 0x0040_2008);
+    mov_edx(&mut code, 8);
+    syscall(&mut code);
+    check_rax(&mut code, 8, &mut failures);
+    code.extend_from_slice(&[0x48, 0x83, 0x3c, 0x25, 0x08, 0x20, 0x40, 0x00, 0x00]);
+    branch_ne_fail(&mut code, &mut failures);
+
+    mov_eax(&mut code, 15);
+    movabs_rdi(&mut code, data_base + zero.0 as u64);
+    mov_esi(&mut code, zero.1 as u32);
+    movabs_rdx(&mut code, 0x0040_2010);
+    syscall(&mut code);
+    check_rax(&mut code, 0, &mut failures);
+    code.extend_from_slice(&[0x81, 0x3c, 0x25, 0x24, 0x20, 0x40, 0x00, 3, 0, 0, 0]);
+    branch_ne_fail(&mut code, &mut failures);
+
+    mov_eax(&mut code, 9);
+    mov_rdi_r12(&mut code);
+    syscall(&mut code);
+    check_rax(&mut code, 0, &mut failures);
+
+    mov_eax(&mut code, 11);
+    movabs_rdi(&mut code, data_base + null.0 as u64);
+    mov_esi(&mut code, null.1 as u32);
+    mov_edx(&mut code, 2);
+    mov_r10d(&mut code, 0);
+    syscall(&mut code);
+    code.extend_from_slice(&[0x48, 0x83, 0xf8, 0x03, 0x0f, 0x8c]);
+    failures.push(code.len());
+    code.extend_from_slice(&[0; 4]);
+    code.extend_from_slice(&[0x49, 0x89, 0xc4]);
+
+    mov_eax(&mut code, 8);
+    mov_rdi_r12(&mut code);
+    movabs_rsi(&mut code, 0x0040_2018);
+    mov_edx(&mut code, 4);
+    syscall(&mut code);
+    check_rax(&mut code, 0, &mut failures);
+
+    mov_eax(&mut code, 1);
+    mov_rdi_r12(&mut code);
+    movabs_rsi(&mut code, data_base + pattern.0 as u64);
+    mov_edx(&mut code, 4);
+    syscall(&mut code);
+    check_rax(&mut code, 4, &mut failures);
+    mov_eax(&mut code, 9);
+    mov_rdi_r12(&mut code);
+    syscall(&mut code);
+    check_rax(&mut code, 0, &mut failures);
+
+    mov_eax(&mut code, 11);
+    movabs_rdi(&mut code, data_base + missing.0 as u64);
+    mov_esi(&mut code, missing.1 as u32);
+    mov_edx(&mut code, 0);
+    mov_r10d(&mut code, 0);
+    syscall(&mut code);
+    check_rax(&mut code, u32::MAX - 1, &mut failures);
+
+    mov_eax(&mut code, 11);
+    movabs_rdi(&mut code, 0xffff_8000_0000_0000);
+    mov_esi(&mut code, 1);
+    mov_edx(&mut code, 0);
+    mov_r10d(&mut code, 0);
+    syscall(&mut code);
+    check_rax(&mut code, u32::MAX - 13, &mut failures);
+
+    mov_eax(&mut code, 14);
+    movabs_rdi(&mut code, data_base + file.0 as u64);
+    mov_esi(&mut code, file.1 as u32);
+    syscall(&mut code);
+    check_rax(&mut code, 0, &mut failures);
+
+    mov_eax(&mut code, 0);
+    mov_edi(&mut code, 0);
+    syscall(&mut code);
+    let failure_target = code.len();
+    mov_eax(&mut code, 0);
+    mov_edi(&mut code, 99);
+    syscall(&mut code);
+    patch_branches(&mut code, &failures, failure_target);
+
+    let mut image = Vec::with_capacity(4 * PAGE_SIZE);
+    image.extend_from_slice(&elf_header(3));
+    image.extend_from_slice(&program_header(
+        5,
+        0x1000,
+        0x0040_0000,
+        code.len() as u64,
+        PAGE_SIZE as u64,
+        0x1000,
+    ));
+    image.extend_from_slice(&program_header(
+        4,
+        0x2000,
+        data_base,
+        data.len() as u64,
+        PAGE_SIZE as u64,
+        0x1000,
+    ));
+    image.extend_from_slice(&program_header(
+        6,
+        0x3000,
+        0x0040_2000,
+        0,
+        PAGE_SIZE as u64,
+        0x1000,
+    ));
+    image.resize(0x1000, 0);
+    image.extend_from_slice(&code);
+    image.resize(0x2000, 0);
+    image.extend_from_slice(&data);
+    image.resize(0x3000, 0);
+    image.resize(0x4000, 0);
+    image
+}
+
+fn add_data(data: &mut Vec<u8>, bytes: &[u8]) -> (usize, usize) {
+    let offset = data.len();
+    data.extend_from_slice(bytes);
+    (offset, bytes.len())
+}
+
+fn mov_eax(code: &mut Vec<u8>, value: u32) {
+    code.push(0xb8);
+    code.extend_from_slice(&value.to_le_bytes());
+}
+
+fn mov_edi(code: &mut Vec<u8>, value: u32) {
+    code.push(0xbf);
+    code.extend_from_slice(&value.to_le_bytes());
+}
+
+fn mov_esi(code: &mut Vec<u8>, value: u32) {
+    code.push(0xbe);
+    code.extend_from_slice(&value.to_le_bytes());
+}
+
+fn mov_edx(code: &mut Vec<u8>, value: u32) {
+    code.push(0xba);
+    code.extend_from_slice(&value.to_le_bytes());
+}
+
+fn mov_r10d(code: &mut Vec<u8>, value: u32) {
+    code.extend_from_slice(&[0x41, 0xba]);
+    code.extend_from_slice(&value.to_le_bytes());
+}
+
+fn movabs_rdi(code: &mut Vec<u8>, value: u64) {
+    code.extend_from_slice(&[0x48, 0xbf]);
+    code.extend_from_slice(&value.to_le_bytes());
+}
+
+fn movabs_rsi(code: &mut Vec<u8>, value: u64) {
+    code.extend_from_slice(&[0x48, 0xbe]);
+    code.extend_from_slice(&value.to_le_bytes());
+}
+
+fn movabs_rdx(code: &mut Vec<u8>, value: u64) {
+    code.extend_from_slice(&[0x48, 0xba]);
+    code.extend_from_slice(&value.to_le_bytes());
+}
+
+fn mov_rdi_r12(code: &mut Vec<u8>) {
+    code.extend_from_slice(&[0x4c, 0x89, 0xe7]);
+}
+
+fn syscall(code: &mut Vec<u8>) {
+    code.extend_from_slice(&[0x0f, 0x05]);
+}
+
+fn check_rax(code: &mut Vec<u8>, expected: u32, failures: &mut Vec<usize>) {
+    code.extend_from_slice(&[0x48, 0x3d]);
+    code.extend_from_slice(&expected.to_le_bytes());
+    branch_ne_fail(code, failures);
+}
+
+fn branch_ne_fail(code: &mut Vec<u8>, failures: &mut Vec<usize>) {
+    code.extend_from_slice(&[0x0f, 0x85]);
+    failures.push(code.len());
+    code.extend_from_slice(&[0; 4]);
+}
+
+fn patch_branches(code: &mut [u8], branches: &[usize], target: usize) {
+    for displacement_offset in branches {
+        let next_instruction = displacement_offset + 4;
+        let displacement = (target as isize - next_instruction as isize) as i32;
+        code[*displacement_offset..next_instruction].copy_from_slice(&displacement.to_le_bytes());
+    }
+}
+
 fn elf_header(program_header_count: u16) -> [u8; ELF_HEADER_SIZE] {
     let mut header = [0u8; ELF_HEADER_SIZE];
     header[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");

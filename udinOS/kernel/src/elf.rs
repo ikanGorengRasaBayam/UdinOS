@@ -5,6 +5,8 @@ use crate::memory::{
     address_space::UserAddressSpace,
     paging::{PageFlags, PagingError},
 };
+use alloc::string::String;
+use alloc::vec;
 use udin_elf::{
     ElfLoadFailure, ElfLoadTarget, ElfPage, ElfPageFlags, ElfPageFlags as PagePermission, PAGE_SIZE,
 };
@@ -13,7 +15,6 @@ pub(crate) mod test_images;
 
 const USER_STACK_LOW: u64 = 0x0000_7fff_fffc_0000;
 const USER_STACK_PAGE_COUNT: u64 = 3;
-const USER_STACK_TOP: u64 = USER_STACK_LOW + USER_STACK_PAGE_COUNT * PAGE_SIZE;
 
 #[derive(Debug)]
 pub(crate) enum ElfLoadError {
@@ -21,6 +22,8 @@ pub(crate) enum ElfLoadError {
     InvalidSegmentAlignment,
     Paging(PagingError),
     Rollback(PagingError, PagingError),
+    InitialStack(udin_elf::InitialStackError),
+    Vfs(udin_vfs::VfsError),
 }
 
 impl ElfLoadError {
@@ -67,6 +70,22 @@ impl ElfLoadError {
                 "ELF mapping failed and rollback ran out of frames"
             }
             Self::Rollback(_, _) => "ELF mapping and rollback failed",
+            Self::InitialStack(error) => match error {
+                udin_elf::InitialStackError::TooManyArguments => {
+                    "ELF initial stack has too many arguments or environment entries"
+                }
+                udin_elf::InitialStackError::StringTooLong => {
+                    "ELF initial stack argument or environment string is too long"
+                }
+                udin_elf::InitialStackError::EmbeddedNul => {
+                    "ELF initial stack string contains an embedded NUL"
+                }
+                udin_elf::InitialStackError::InsufficientSpace => {
+                    "ELF initial argument/environment stack is too large"
+                }
+                udin_elf::InitialStackError::InvalidBase => "ELF initial stack address is invalid",
+            },
+            Self::Vfs(_) => "could not read executable from VFS",
         }
     }
 }
@@ -133,6 +152,26 @@ impl ElfLoadTarget for KernelElfTarget {
 }
 
 pub(crate) fn load(bytes: &[u8]) -> Result<LoadedUserImage, ElfLoadError> {
+    load_with_arguments(bytes, &[], &[])
+}
+
+pub(crate) fn load_from_vfs(
+    path: &str,
+    argv: &[String],
+    envp: &[String],
+) -> Result<LoadedUserImage, ElfLoadError> {
+    const MAX_EXECUTABLE_BYTES: usize = 2 * 1024 * 1024;
+    let bytes = crate::vfs::read_file(path, MAX_EXECUTABLE_BYTES).map_err(ElfLoadError::Vfs)?;
+    let argv: alloc::vec::Vec<&str> = argv.iter().map(String::as_str).collect();
+    let envp: alloc::vec::Vec<&str> = envp.iter().map(String::as_str).collect();
+    load_with_arguments(&bytes, &argv, &envp)
+}
+
+fn load_with_arguments(
+    bytes: &[u8],
+    argv: &[&str],
+    envp: &[&str],
+) -> Result<LoadedUserImage, ElfLoadError> {
     let address_space = UserAddressSpace::create().map_err(ElfLoadError::Paging)?;
     let mut target = KernelElfTarget::new(address_space);
     let image = udin_elf::load_with(bytes, &mut target).map_err(|failure| match failure {
@@ -159,9 +198,29 @@ pub(crate) fn load(bytes: &[u8]) -> Result<LoadedUserImage, ElfLoadError> {
             };
         }
     }
+    let mut stack = vec![0; (USER_STACK_PAGE_COUNT * PAGE_SIZE) as usize];
+    let initial_stack = match udin_elf::build_initial_stack(&mut stack, USER_STACK_LOW, argv, envp)
+    {
+        Ok(pointer) => pointer,
+        Err(error) => {
+            return match address_space.destroy() {
+                Ok(()) => Err(ElfLoadError::InitialStack(error)),
+                Err(rollback_error) => Err(ElfLoadError::Rollback(
+                    PagingError::AddressSpaceActive,
+                    rollback_error,
+                )),
+            };
+        }
+    };
+    if let Err(error) = address_space.write(USER_STACK_LOW, &stack) {
+        return match address_space.destroy() {
+            Ok(()) => Err(ElfLoadError::Paging(error)),
+            Err(rollback_error) => Err(ElfLoadError::Rollback(error, rollback_error)),
+        };
+    }
     Ok(LoadedUserImage {
         address_space,
         entry: image.entry,
-        stack_top: USER_STACK_TOP,
+        stack_top: initial_stack,
     })
 }

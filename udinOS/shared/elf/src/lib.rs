@@ -18,6 +18,124 @@ pub const PF_R: u32 = 4;
 pub const USER_SPACE_END: u64 = 0x0000_8000_0000_0000;
 pub const MAX_LOAD_SEGMENTS: usize = 16;
 pub const PAGE_SIZE: u64 = 4096;
+pub const MAX_ARGS: usize = 32;
+pub const MAX_ARG_LEN: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitialStackError {
+    TooManyArguments,
+    StringTooLong,
+    EmbeddedNul,
+    InsufficientSpace,
+    InvalidBase,
+}
+
+pub fn build_initial_stack(
+    stack: &mut [u8],
+    stack_base: u64,
+    argv: &[&str],
+    envp: &[&str],
+) -> Result<u64, InitialStackError> {
+    if argv.len() > MAX_ARGS || envp.len() > MAX_ARGS {
+        return Err(InitialStackError::TooManyArguments);
+    }
+    let stack_end = stack_base
+        .checked_add(stack.len() as u64)
+        .ok_or(InitialStackError::InvalidBase)?;
+    if stack_end >= USER_SPACE_END || stack_base & (PAGE_SIZE - 1) != 0 {
+        return Err(InitialStackError::InvalidBase);
+    }
+
+    let mut cursor = stack.len();
+    let mut argv_addresses = [0u64; MAX_ARGS];
+    let mut env_addresses = [0u64; MAX_ARGS];
+
+    for (index, value) in envp.iter().enumerate().rev() {
+        env_addresses[index] = push_stack_string(stack, &mut cursor, stack_base, value)?;
+    }
+    for (index, value) in argv.iter().enumerate().rev() {
+        argv_addresses[index] = push_stack_string(stack, &mut cursor, stack_base, value)?;
+    }
+
+    cursor &= !0xf;
+    let words = argv
+        .len()
+        .checked_add(envp.len())
+        .and_then(|count| count.checked_add(3))
+        .ok_or(InitialStackError::InsufficientSpace)?;
+    let table_bytes = words
+        .checked_mul(core::mem::size_of::<u64>())
+        .ok_or(InitialStackError::InsufficientSpace)?;
+    let rsp_offset = cursor
+        .checked_sub(table_bytes)
+        .ok_or(InitialStackError::InsufficientSpace)?;
+    let aligned_rsp = rsp_offset & !0xf;
+    if aligned_rsp > rsp_offset {
+        return Err(InitialStackError::InsufficientSpace);
+    }
+    let mut write_offset = aligned_rsp;
+    write_stack_word(stack, &mut write_offset, argv.len() as u64)?;
+    for address in argv_addresses.iter().take(argv.len()) {
+        write_stack_word(stack, &mut write_offset, *address)?;
+    }
+    write_stack_word(stack, &mut write_offset, 0)?;
+    for address in env_addresses.iter().take(envp.len()) {
+        write_stack_word(stack, &mut write_offset, *address)?;
+    }
+    write_stack_word(stack, &mut write_offset, 0)?;
+    if write_offset > cursor || (stack_base + aligned_rsp as u64) & 0xf != 0 {
+        return Err(InitialStackError::InsufficientSpace);
+    }
+    Ok(stack_base + aligned_rsp as u64)
+}
+
+fn push_stack_string(
+    stack: &mut [u8],
+    cursor: &mut usize,
+    stack_base: u64,
+    value: &str,
+) -> Result<u64, InitialStackError> {
+    if value.len() > MAX_ARG_LEN {
+        return Err(InitialStackError::StringTooLong);
+    }
+    if value.as_bytes().contains(&0) {
+        return Err(InitialStackError::EmbeddedNul);
+    }
+    let bytes = value
+        .len()
+        .checked_add(1)
+        .ok_or(InitialStackError::InsufficientSpace)?;
+    *cursor = cursor
+        .checked_sub(bytes)
+        .ok_or(InitialStackError::InsufficientSpace)?;
+    let end = cursor
+        .checked_add(bytes)
+        .ok_or(InitialStackError::InsufficientSpace)?;
+    let destination = stack
+        .get_mut(*cursor..end)
+        .ok_or(InitialStackError::InsufficientSpace)?;
+    destination[..value.len()].copy_from_slice(value.as_bytes());
+    destination[value.len()] = 0;
+    stack_base
+        .checked_add(*cursor as u64)
+        .ok_or(InitialStackError::InvalidBase)
+}
+
+fn write_stack_word(
+    stack: &mut [u8],
+    cursor: &mut usize,
+    value: u64,
+) -> Result<(), InitialStackError> {
+    let end = cursor
+        .checked_add(core::mem::size_of::<u64>())
+        .ok_or(InitialStackError::InsufficientSpace)?;
+    let destination = stack
+        .get_mut(*cursor..end)
+        .ok_or(InitialStackError::InsufficientSpace)?;
+    destination.copy_from_slice(&value.to_le_bytes());
+    *cursor = end;
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ElfError {
@@ -483,5 +601,64 @@ mod tests {
         assert_eq!(result, Err(ElfLoadFailure::Operation(())));
         assert!(target.rolled_back);
         assert_eq!(target.mapped.len(), 1);
+    }
+
+    #[test]
+    fn initial_stack_serializes_argv_envp_and_preserves_alignment() {
+        let mut stack = [0; 1024];
+        let base = 0x7000_0000;
+        let rsp =
+            build_initial_stack(&mut stack, base, &["/sbin/init", "worker"], &["A=B"]).unwrap();
+        assert_eq!(rsp & 0xf, 0);
+        let offset = (rsp - base) as usize;
+        let word = |index: usize| {
+            u64::from_le_bytes(
+                stack[offset + index * 8..offset + (index + 1) * 8]
+                    .try_into()
+                    .unwrap(),
+            )
+        };
+        assert_eq!(word(0), 2);
+        let argv0 = word(1);
+        let argv1 = word(2);
+        assert_eq!(word(3), 0);
+        let envp0 = word(4);
+        assert_eq!(word(5), 0);
+        for (address, value) in [
+            (argv0, b"/sbin/init\0".as_slice()),
+            (argv1, b"worker\0"),
+            (envp0, b"A=B\0"),
+        ] {
+            let string_offset = (address - base) as usize;
+            assert_eq!(&stack[string_offset..string_offset + value.len()], value);
+        }
+    }
+
+    #[test]
+    fn initial_stack_rejects_argument_limits_nul_and_stack_overflow() {
+        let mut stack = [0; 128];
+        let too_many = alloc::vec!["x"; MAX_ARGS + 1];
+        assert_eq!(
+            build_initial_stack(&mut stack, 0x7000_0000, &too_many, &[]),
+            Err(InitialStackError::TooManyArguments)
+        );
+        let too_long = "x".repeat(MAX_ARG_LEN + 1);
+        assert_eq!(
+            build_initial_stack(&mut stack, 0x7000_0000, &[too_long.as_str()], &[]),
+            Err(InitialStackError::StringTooLong)
+        );
+        assert_eq!(
+            build_initial_stack(&mut stack, 0x7000_0000, &["bad\0arg"], &[]),
+            Err(InitialStackError::EmbeddedNul)
+        );
+        assert_eq!(
+            build_initial_stack(
+                &mut stack[..16],
+                0x7000_0000,
+                &["argument longer than stack"],
+                &[]
+            ),
+            Err(InitialStackError::InsufficientSpace)
+        );
     }
 }

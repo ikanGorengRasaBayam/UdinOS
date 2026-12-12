@@ -32,6 +32,8 @@ const CR4_PCIDE: u64 = 1 << 17;
 const VMM_TEST_ADDRESS: u64 = 0xffff_9000_0040_1000;
 const KERNEL_STACK_ARENA_BASE: u64 = 0xffff_a000_0000_0000;
 const KERNEL_STACK_ARENA_SIZE: u64 = 64 * 128 * 1024;
+const MMIO_ARENA_BASE: u64 = 0xffff_b000_0000_0000;
+const MMIO_ARENA_SIZE: u64 = 1 << 36;
 const IDENTITY_MAP_PROBE_VALUE: u64 = 0x4944_454e_5449_5459;
 const POST_TRANSITION_VMM_PROBE_VALUE: u64 = 0x564d_4d5f_4848_444d;
 
@@ -40,6 +42,7 @@ static PAT_ENABLED: AtomicBool = AtomicBool::new(false);
 static HHDM_ACTIVE: AtomicBool = AtomicBool::new(false);
 static IDENTITY_MAP_ACTIVE: AtomicBool = AtomicBool::new(true);
 static KERNEL_ROOT: AtomicU64 = AtomicU64::new(0);
+static MMIO_ARENA_NEXT: AtomicU64 = AtomicU64::new(0);
 static mut GUARD_PAGES: GuardPageRegistry = GuardPageRegistry::empty();
 static VMM_LOCK: InterruptSpinLock<()> = InterruptSpinLock::new_ranked((), VMM_LOCK_RANK);
 
@@ -124,6 +127,7 @@ pub enum PagingError {
     HugePageConflict,
     OutOfMemory,
     AllocatorFailure,
+    RollbackFailed,
     UnsupportedPcide,
     UnsupportedPatLayout,
     UnsupportedCachePolicy,
@@ -2088,7 +2092,6 @@ fn initialize_hhdm(nx_enabled: bool) -> Result<(), PagingError> {
     if read_entry(root, indices[0]) & PTE_PRESENT != 0 {
         return Err(PagingError::HhdmConflict);
     }
-
     // SAFETY: Initialization runs single-core with interrupts disabled.
     let pdpt_frame = unsafe { super::allocate_frame() }.ok_or(PagingError::OutOfMemory)?;
     zero_frame(pdpt_frame);
@@ -2110,6 +2113,80 @@ fn initialize_hhdm(nx_enabled: bool) -> Result<(), PagingError> {
     reload_cr3(root);
     HHDM_ACTIVE.store(true, Ordering::Release);
     Ok(())
+}
+
+/// Maps a reserved device BAR above the direct-map physical limit into a
+/// dedicated kernel MMIO arena.
+///
+/// # Safety
+/// The caller must own the reserved range and invoke this before APs start,
+/// with interrupts disabled and no competing page-table mutation.
+pub(crate) unsafe fn map_mmio_alias(physical_start: u64, length: u64) -> Result<u64, PagingError> {
+    if crate::arch::multiprocessor_online()
+        || length == 0
+        || physical_start % PAGE_SIZE != 0
+        || length % PAGE_SIZE != 0
+    {
+        return Err(PagingError::InvalidMmioRange);
+    }
+    let physical_end = physical_start
+        .checked_add(length)
+        .ok_or(PagingError::InvalidMmioRange)?;
+    if physical_end > (1 << 52) {
+        return Err(PagingError::InvalidMmioRange);
+    }
+    let offset = MMIO_ARENA_NEXT
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            current
+                .checked_add(length)
+                .filter(|end| *end <= MMIO_ARENA_SIZE)
+        })
+        .map_err(|_| PagingError::OutOfMemory)?;
+    let virtual_start = MMIO_ARENA_BASE
+        .checked_add(offset)
+        .ok_or(PagingError::InvalidMmioRange)?;
+    let mut mapped_pages = 0;
+    let flags = PageFlags::WRITABLE
+        .union(PageFlags(PTE_WRITE_THROUGH | PTE_CACHE_DISABLE))
+        .union(if NX_ENABLED.load(Ordering::Acquire) {
+            PageFlags::NO_EXECUTE
+        } else {
+            PageFlags::READ_ONLY
+        });
+    while mapped_pages < length {
+        let virtual_address = virtual_start
+            .checked_add(mapped_pages)
+            .ok_or(PagingError::InvalidMmioRange)?;
+        let physical_address = physical_start
+            .checked_add(mapped_pages)
+            .ok_or(PagingError::InvalidMmioRange)?;
+        // SAFETY: This pre-AP mapping uses an exclusive arena slot for a
+        // firmware-assigned PCI MMIO range.
+        if let Err(error) = unsafe { map_page(virtual_address, physical_address, flags) } {
+            let mut rollback = 0;
+            let mut rollback_failed = false;
+            while rollback < mapped_pages {
+                // SAFETY: These mappings were created above and no device has
+                // received the virtual address yet.
+                if unsafe { unmap_page(virtual_start + rollback) }.is_err() {
+                    rollback_failed = true;
+                }
+                rollback += PAGE_SIZE;
+            }
+            if rollback_failed {
+                return Err(PagingError::RollbackFailed);
+            }
+            if MMIO_ARENA_NEXT
+                .compare_exchange(offset + length, offset, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return Err(PagingError::RollbackFailed);
+            }
+            return Err(error);
+        }
+        mapped_pages += PAGE_SIZE;
+    }
+    Ok(virtual_start)
 }
 
 fn verify_hhdm() -> Result<(), PagingError> {

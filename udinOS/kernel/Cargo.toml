@@ -14,6 +14,8 @@ udin-scheduler = { path = "../shared/scheduler" }
 udin-terminal = { path = "../shared/terminal" }
 udin-udinsys = { path = "../shared/udinsys" }
 udin-elf = { path = "../shared/elf" }
+udin-storage = { path = "../shared/storage" }
+udin-vfs = { path = "../shared/vfs" }
 
 [[bin]]
 name = "udin-kernel"

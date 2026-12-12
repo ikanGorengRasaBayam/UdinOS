@@ -136,6 +136,25 @@ pub(crate) fn set_syscall_kernel_stack_top(stack_top: u64) -> bool {
     true
 }
 
+pub(crate) fn syscall_user_rsp() -> u64 {
+    current_local()
+        .map(|local| local.syscall_user_rsp.load(Ordering::Acquire))
+        .unwrap_or(0)
+}
+
+pub(crate) fn set_syscall_user_rsp(stack_pointer: u64) -> bool {
+    let Some(local) = current_local() else {
+        return false;
+    };
+    if !local.online.load(Ordering::Acquire) {
+        return false;
+    }
+    local
+        .syscall_user_rsp
+        .store(stack_pointer, Ordering::Release);
+    true
+}
+
 pub(crate) fn current() -> Option<CpuLocalInfo> {
     let local = current_local()?;
     if !local.online.load(Ordering::Acquire) {

@@ -214,9 +214,9 @@ through their UC HHDM aliases. From the guarded higher-half stack, the kernel
 clears PML4 entry 0 and flushes global and non-global translations. The
 inactive UEFI stack and static TSS fallback remain mapped through the HHDM.
 
-`KStack`, `Heap`, `VMM`, and `PMM` use `InterruptSpinLock` ranks in the
-one-way order `KStack -> Heap -> VMM -> PMM`. Rank state is tracked per logical
-CPU; an inversion or same-rank re-entry is fatal. The VMM serializes
+`KStack`, `VFS`, `TTY`, `Heap`, `VMM`, and `PMM` use `InterruptSpinLock` ranks
+in the one-way order `KStack -> VFS -> TTY -> Heap -> VMM -> PMM`. Rank state
+is tracked per logical CPU; an inversion or same-rank re-entry is fatal. The VMM serializes
 page-table/guard-registry metadata and may acquire PMM while it holds VMM.
 The boot lock-order probe reads back each active rank and its restoration after
 each guard is dropped. Before AP startup, unknown CPU identity uses the BSP
@@ -286,14 +286,17 @@ kernel configures PAT index 3 as UC and index 4 as WC while preserving WB index
 0. It applies UC and NX when available to UEFI `EfiMemoryMappedIO` and
 `EfiMemoryMappedIOPortSpace` descriptors, MADT local-APIC and IOAPIC register
 pages, the validated GOP framebuffer, and assigned PCI memory BARs discovered
-on PCI segment 0. A prefetchable PCI BAR
-may be upgraded from UC to WC under the same UEFI-capability and PAT checks
-used for the framebuffer. PCI configuration
+on PCI segment 0. A BAR within the HHDM uses its direct-map alias; an assigned
+BAR above 512 GiB is mapped UC/NX in the dedicated kernel MMIO arena and is not
+added to the broad HHDM. `physical_to_virtual` therefore remains valid only for
+the direct-map range. A prefetchable BAR within the HHDM may be upgraded from
+UC to WC under the same UEFI-capability and PAT checks used for the framebuffer.
+PCI configuration
 mechanism 1 scans bus 0 and secondary buses from PCI-to-PCI bridges. BAR sizing
 temporarily disables I/O and memory decode, then restores the original BAR
-values and command bits before changing page tables. I/O BARs, unassigned BARs,
-malformed ranges, and ranges outside the HHDM are not mapped; failure to apply
-UC to an in-range assigned BAR halts boot.
+values and command bits before changing page tables. I/O BARs and unassigned
+BARs are not mapped; malformed ranges or physical addresses outside the
+architectural address width are rejected.
 
 UEFI descriptor cacheability attributes are treated as supported capabilities,
 not as the cache mode currently active in page tables. After PCI BAR setup, the
@@ -396,21 +399,20 @@ word.
 
 The shared `udin-pci` decoder validates 32-bit, 64-bit, and below-1-MiB
 apertures for power-of-two size, base alignment, and address overflow. The
-kernel page-rounds valid in-HHDM ranges, applies UC to both aliases, then
-upgrades a BAR to WC only when it is marked prefetchable and the full rounded
-range is advertised WC-capable by UEFI MMIO descriptors. If an assigned
-in-range BAR cannot be made UC, or an eligible WC transition fails, boot stops
-with an explicit serial error. Framebuffer WC is suppressed if it overlaps a
-non-prefetchable BAR. I/O BARs and unassigned resources are not mapped;
-malformed or out-of-HHDM apertures are counted as skipped. This only
-establishes mappings; it does not initialize or use PCI devices.
+kernel page-rounds valid in-HHDM ranges and applies UC to both active aliases.
+BARs above the HHDM use a dedicated, bounded virtual arena with UC page-table
+selectors; mappings are created before AP startup and remain static. In-HHDM
+prefetchable BARs may be upgraded to WC only when the full rounded range is
+advertised WC-capable by UEFI MMIO descriptors. An eligible WC transition or
+UC mapping failure is surfaced as a boot error. Framebuffer WC is suppressed
+if it overlaps a non-prefetchable BAR. This PCI setup now also supplies
+validated Virtio PCI capability regions to the block driver; it does not enable
+MSI/MSI-X.
 
-QEMU/OVMF Q35 APIC/NX and PIC/no-NX boots each reported 5 PCI functions, 3
-memory BARs mapped UC, 0 WC, and 0 skipped. The three ranges in this QEMU
-configuration were the 16-MiB VGA aperture at `0x80000000` and two 4-KiB
-apertures at `0x81011000` and `0x81010000`. Both boots continued through
-framebuffer console initialization and reached the idle loop. The runs were
-stopped after the required serial checks (timeout status 124).
+The QEMU storage profiles exercise a modern Virtio block device whose
+prefetchable 64-bit BAR is above the HHDM limit. The kernel maps that BAR in the
+MMIO arena, configures the device, and passes the GPT partition read/write
+probe on APIC/NX, SMP, PIC/no-NX, and KVM profiles.
 
 ### GOP Framebuffer Handoff
 

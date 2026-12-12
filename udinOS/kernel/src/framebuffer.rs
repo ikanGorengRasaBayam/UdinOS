@@ -3,6 +3,9 @@
 
 use alloc::vec::Vec;
 use udin_memory::heap::HEAP_PAGE_SIZE;
+use udin_terminal::bitmap_font::{
+    glyph, glyph_pixels, CELL_HEIGHT, CELL_WIDTH, GLYPH_HEIGHT, GLYPH_WIDTH,
+};
 use udin_terminal::{DirtyRect, DirtyRegion, TextBuffer};
 use udin_ubp::FramebufferInfo;
 
@@ -118,7 +121,7 @@ impl Renderer {
         color: (u8, u8, u8),
     ) -> Result<(), &'static str> {
         let character_step = scale
-            .checked_mul(6)
+            .checked_mul(CELL_WIDTH)
             .ok_or("framebuffer text scale overflow")?;
         for (index, character) in text.bytes().enumerate() {
             let index = u32::try_from(index).map_err(|_| "framebuffer text is too long")?;
@@ -142,27 +145,22 @@ impl Renderer {
         character: u8,
         color: (u8, u8, u8),
     ) -> Result<(), &'static str> {
-        for (row, bits) in glyph(character).iter().copied().enumerate() {
+        for (row, column) in glyph_pixels(glyph(character)) {
             let row = u32::try_from(row).map_err(|_| "invalid framebuffer glyph")?;
-            for column in 0..5u32 {
-                if bits & (1 << (4 - column)) == 0 {
-                    continue;
-                }
-                let origin_y = y
-                    .checked_add(
-                        row.checked_mul(scale)
-                            .ok_or("framebuffer text position overflow")?,
-                    )
-                    .ok_or("framebuffer text position overflow")?;
-                let pixel_x = x
-                    .checked_add(
-                        column
-                            .checked_mul(scale)
-                            .ok_or("framebuffer text position overflow")?,
-                    )
-                    .ok_or("framebuffer text position overflow")?;
-                self.fill_rect(pixel_x, origin_y, scale, scale, color)?;
-            }
+            let origin_y = y
+                .checked_add(
+                    row.checked_mul(scale)
+                        .ok_or("framebuffer text position overflow")?,
+                )
+                .ok_or("framebuffer text position overflow")?;
+            let pixel_x = x
+                .checked_add(
+                    column
+                        .checked_mul(scale)
+                        .ok_or("framebuffer text position overflow")?,
+                )
+                .ok_or("framebuffer text position overflow")?;
+            self.fill_rect(pixel_x, origin_y, scale, scale, color)?;
         }
         Ok(())
     }
@@ -429,8 +427,8 @@ impl TextConsole {
             1
         };
         loop {
-            let cell_width = 6 * scale;
-            let cell_height = 9 * scale;
+            let cell_width = CELL_WIDTH * scale;
+            let cell_height = CELL_HEIGHT * scale;
             let body_top = 18 * scale;
             let columns = info.width / cell_width;
             let rows = info.height.saturating_sub(body_top) / cell_height;
@@ -561,8 +559,11 @@ impl TextConsole {
                 Some(color) => ansi_color(color)?,
                 None => FOREGROUND,
             };
+            let glyph_y = origin_y
+                .checked_add(self.scale)
+                .ok_or("framebuffer glyph position overflow")?;
             self.renderer
-                .draw_glyph(origin_x, origin_y, self.scale, character, foreground)?;
+                .draw_glyph(origin_x, glyph_y, self.scale, character, foreground)?;
         }
 
         if let Some((cursor_column, cursor_row)) = buffer.cursor() {
@@ -575,10 +576,15 @@ impl TextConsole {
                 .checked_mul(self.cell_width)
                 .ok_or("framebuffer console cursor offset overflow")?;
             let origin_y = origin_y
-                .checked_add(7 * self.scale)
+                .checked_add((1 + GLYPH_HEIGHT as u32) * self.scale)
                 .ok_or("framebuffer console cursor offset overflow")?;
-            self.renderer
-                .fill_rect(origin_x, origin_y, 5 * self.scale, self.scale, ACCENT)?;
+            self.renderer.fill_rect(
+                origin_x,
+                origin_y,
+                GLYPH_WIDTH * self.scale,
+                self.scale,
+                ACCENT,
+            )?;
         }
         Ok(())
     }
@@ -783,115 +789,4 @@ fn ansi_color(index: u8) -> Result<(u8, u8, u8), &'static str> {
         .get(usize::from(index))
         .copied()
         .ok_or("terminal ANSI color index is out of bounds")
-}
-
-fn glyph(character: u8) -> [u8; 7] {
-    const UPPER: [[u8; 7]; 26] = [
-        [14, 17, 17, 31, 17, 17, 17],
-        [30, 17, 17, 30, 17, 17, 30],
-        [14, 17, 16, 16, 16, 17, 14],
-        [30, 17, 17, 17, 17, 17, 30],
-        [31, 16, 16, 30, 16, 16, 31],
-        [31, 16, 16, 30, 16, 16, 16],
-        [14, 17, 16, 23, 17, 17, 15],
-        [17, 17, 17, 31, 17, 17, 17],
-        [14, 4, 4, 4, 4, 4, 14],
-        [7, 2, 2, 2, 2, 18, 12],
-        [17, 18, 20, 24, 20, 18, 17],
-        [16, 16, 16, 16, 16, 16, 31],
-        [17, 27, 21, 21, 17, 17, 17],
-        [17, 25, 21, 19, 17, 17, 17],
-        [14, 17, 17, 17, 17, 17, 14],
-        [30, 17, 17, 30, 16, 16, 16],
-        [14, 17, 17, 17, 21, 18, 13],
-        [30, 17, 17, 30, 20, 18, 17],
-        [15, 16, 16, 14, 1, 1, 30],
-        [31, 4, 4, 4, 4, 4, 4],
-        [17, 17, 17, 17, 17, 17, 14],
-        [17, 17, 17, 17, 17, 10, 4],
-        [17, 17, 17, 21, 21, 21, 10],
-        [17, 17, 10, 4, 10, 17, 17],
-        [17, 17, 10, 4, 4, 4, 4],
-        [31, 1, 2, 4, 8, 16, 31],
-    ];
-    const DIGITS: [[u8; 7]; 10] = [
-        [14, 17, 19, 21, 25, 17, 14],
-        [4, 12, 4, 4, 4, 4, 14],
-        [14, 17, 1, 2, 4, 8, 31],
-        [30, 1, 1, 14, 1, 1, 30],
-        [2, 6, 10, 18, 31, 2, 2],
-        [31, 16, 16, 30, 1, 1, 30],
-        [14, 16, 16, 30, 17, 17, 14],
-        [31, 1, 2, 4, 8, 8, 8],
-        [14, 17, 17, 14, 17, 17, 14],
-        [14, 17, 17, 15, 1, 1, 14],
-    ];
-    const LOWER: [[u8; 7]; 26] = [
-        [0, 0, 14, 1, 15, 17, 15],
-        [16, 16, 30, 17, 17, 17, 30],
-        [0, 0, 14, 16, 16, 17, 14],
-        [1, 1, 15, 17, 17, 17, 15],
-        [0, 0, 14, 17, 31, 16, 14],
-        [6, 9, 8, 28, 8, 8, 8],
-        [0, 0, 15, 17, 17, 15, 1],
-        [16, 16, 30, 17, 17, 17, 17],
-        [4, 0, 12, 4, 4, 4, 14],
-        [2, 0, 6, 2, 2, 18, 12],
-        [16, 16, 18, 20, 24, 20, 18],
-        [12, 4, 4, 4, 4, 4, 14],
-        [0, 0, 26, 21, 21, 21, 21],
-        [0, 0, 30, 17, 17, 17, 17],
-        [0, 0, 14, 17, 17, 17, 14],
-        [0, 0, 30, 17, 17, 30, 16],
-        [0, 0, 15, 17, 17, 15, 1],
-        [0, 0, 22, 25, 16, 16, 16],
-        [0, 0, 15, 16, 14, 1, 30],
-        [8, 8, 28, 8, 8, 9, 6],
-        [0, 0, 17, 17, 17, 19, 13],
-        [0, 0, 17, 17, 17, 10, 4],
-        [0, 0, 17, 17, 21, 21, 10],
-        [0, 0, 17, 10, 4, 10, 17],
-        [0, 0, 17, 17, 17, 15, 1],
-        [0, 0, 31, 2, 4, 8, 31],
-    ];
-
-    match character {
-        b'A'..=b'Z' => UPPER[usize::from(character - b'A')],
-        b'a'..=b'z' => LOWER[usize::from(character - b'a')],
-        b'0'..=b'9' => DIGITS[usize::from(character - b'0')],
-        b' ' => [0; 7],
-        b'!' => [4, 4, 4, 4, 4, 0, 4],
-        b'"' => [10, 10, 10, 0, 0, 0, 0],
-        b'#' => [10, 31, 10, 10, 31, 10, 0],
-        b'$' => [4, 15, 20, 14, 5, 30, 4],
-        b'%' => [17, 2, 4, 8, 16, 17, 0],
-        b'&' => [12, 18, 20, 8, 21, 18, 13],
-        b'\'' => [4, 4, 2, 0, 0, 0, 0],
-        b'(' => [2, 4, 8, 8, 8, 4, 2],
-        b')' => [8, 4, 2, 2, 2, 4, 8],
-        b'*' => [0, 21, 14, 31, 14, 21, 0],
-        b'+' => [0, 4, 4, 31, 4, 4, 0],
-        b',' => [0, 0, 0, 0, 4, 4, 8],
-        b'-' => [0, 0, 0, 31, 0, 0, 0],
-        b'.' => [0, 0, 0, 0, 0, 12, 12],
-        b'/' => [1, 2, 4, 8, 16, 0, 0],
-        b':' => [0, 12, 12, 0, 12, 12, 0],
-        b';' => [0, 12, 12, 0, 4, 4, 8],
-        b'<' => [2, 4, 8, 16, 8, 4, 2],
-        b'=' => [0, 31, 0, 31, 0, 0, 0],
-        b'>' => [8, 4, 2, 1, 2, 4, 8],
-        b'?' => [14, 17, 1, 2, 4, 0, 4],
-        b'@' => [14, 17, 1, 13, 21, 21, 14],
-        b'[' => [14, 8, 8, 8, 8, 8, 14],
-        b'\\' => [16, 8, 4, 2, 1, 0, 0],
-        b']' => [14, 2, 2, 2, 2, 2, 14],
-        b'^' => [4, 10, 17, 0, 0, 0, 0],
-        b'_' => [0, 0, 0, 0, 0, 0, 31],
-        b'`' => [8, 4, 2, 0, 0, 0, 0],
-        b'{' => [2, 4, 4, 8, 4, 4, 2],
-        b'|' => [4, 4, 4, 4, 4, 4, 4],
-        b'}' => [8, 4, 4, 2, 4, 4, 8],
-        b'~' => [0, 0, 9, 22, 0, 0, 0],
-        _ => [14, 17, 1, 2, 4, 0, 4],
-    }
 }

@@ -5,9 +5,11 @@ use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 pub(crate) const KSTACK_LOCK_RANK: u8 = 1;
-pub(crate) const HEAP_LOCK_RANK: u8 = 2;
-pub(crate) const VMM_LOCK_RANK: u8 = 3;
-pub(crate) const PMM_LOCK_RANK: u8 = 4;
+pub(crate) const VFS_LOCK_RANK: u8 = 2;
+pub(crate) const TTY_LOCK_RANK: u8 = 3;
+pub(crate) const HEAP_LOCK_RANK: u8 = 4;
+pub(crate) const VMM_LOCK_RANK: u8 = 5;
+pub(crate) const PMM_LOCK_RANK: u8 = 6;
 const MAX_LOCK_CPUS: usize = 8;
 
 static ACTIVE_LOCK_RANKS: [AtomicU8; MAX_LOCK_CPUS] = [const { AtomicU8::new(0) }; MAX_LOCK_CPUS];
@@ -294,6 +296,8 @@ pub(crate) fn verify_interrupt_spin_lock() -> bool {
 
 pub(crate) fn verify_lock_hierarchy() -> bool {
     static KSTACK: InterruptSpinLock<()> = InterruptSpinLock::new_ranked((), KSTACK_LOCK_RANK);
+    static VFS: InterruptSpinLock<()> = InterruptSpinLock::new_ranked((), VFS_LOCK_RANK);
+    static TTY: InterruptSpinLock<()> = InterruptSpinLock::new_ranked((), TTY_LOCK_RANK);
     static HEAP: InterruptSpinLock<()> = InterruptSpinLock::new_ranked((), HEAP_LOCK_RANK);
     static VMM: InterruptSpinLock<()> = InterruptSpinLock::new_ranked((), VMM_LOCK_RANK);
     static PMM: InterruptSpinLock<()> = InterruptSpinLock::new_ranked((), PMM_LOCK_RANK);
@@ -301,6 +305,10 @@ pub(crate) fn verify_lock_hierarchy() -> bool {
     let cpu = lock_cpu_index();
     let kstack = KSTACK.lock();
     let kstack_rank = ACTIVE_LOCK_RANKS[cpu].load(Ordering::Relaxed) == KSTACK_LOCK_RANK;
+    let vfs = VFS.lock();
+    let vfs_rank = ACTIVE_LOCK_RANKS[cpu].load(Ordering::Relaxed) == VFS_LOCK_RANK;
+    let tty = TTY.lock();
+    let tty_rank = ACTIVE_LOCK_RANKS[cpu].load(Ordering::Relaxed) == TTY_LOCK_RANK;
     let heap = HEAP.lock();
     let heap_rank = ACTIVE_LOCK_RANKS[cpu].load(Ordering::Relaxed) == HEAP_LOCK_RANK;
     let vmm = VMM.lock();
@@ -311,14 +319,22 @@ pub(crate) fn verify_lock_hierarchy() -> bool {
     drop(vmm);
     let vmm_unwound = ACTIVE_LOCK_RANKS[cpu].load(Ordering::Relaxed) == HEAP_LOCK_RANK;
     drop(heap);
-    let heap_unwound = ACTIVE_LOCK_RANKS[cpu].load(Ordering::Relaxed) == KSTACK_LOCK_RANK;
+    let heap_unwound = ACTIVE_LOCK_RANKS[cpu].load(Ordering::Relaxed) == TTY_LOCK_RANK;
+    drop(tty);
+    let tty_unwound = ACTIVE_LOCK_RANKS[cpu].load(Ordering::Relaxed) == VFS_LOCK_RANK;
+    drop(vfs);
+    let vfs_unwound = ACTIVE_LOCK_RANKS[cpu].load(Ordering::Relaxed) == KSTACK_LOCK_RANK;
     drop(kstack);
     let all_unwound = ACTIVE_LOCK_RANKS[cpu].load(Ordering::Relaxed) == 0;
     kstack_rank
+        && vfs_rank
+        && tty_rank
         && heap_rank
         && vmm_rank
         && pmm_unwound
         && vmm_unwound
         && heap_unwound
+        && tty_unwound
+        && vfs_unwound
         && all_unwound
 }

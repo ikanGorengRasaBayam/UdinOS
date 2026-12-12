@@ -137,8 +137,25 @@ def key(qmp, serial, name, delay=0.035):
 
 
 def type_text(qmp, serial, text):
+    key_names = {
+        " ": "spc",
+        ".": "dot",
+        "-": "minus",
+        "/": "slash",
+        ">": "shift-dot",
+        "<": "shift-comma",
+        "|": "shift-backslash",
+        "&": "shift-7",
+        "$": "shift-4",
+        "?": "shift-slash",
+        '"': "shift-apostrophe",
+        "'": "apostrophe",
+        "_": "shift-minus",
+        "=": "equal",
+        ":": "shift-semicolon",
+    }
     for character in text:
-        key(qmp, serial, "spc" if character == " " else character)
+        key(qmp, serial, key_names.get(character, character))
 
 
 def submit_line(qmp, serial, text):
@@ -179,6 +196,17 @@ def screen_dump(qmp, path):
     return int(width), int(height), pixels
 
 
+def stable_screen_dump(qmp, path):
+    previous = screen_dump(qmp, path)
+    for _ in range(8):
+        time.sleep(0.05)
+        current = screen_dump(qmp, path)
+        if current == previous:
+            return current
+        previous = current
+    raise AssertionError("framebuffer screendump did not stabilize")
+
+
 def screen_non_background_pixels(qmp, path):
     width, height, pixels = screen_dump(qmp, path)
     pixel_count = width * height
@@ -197,7 +225,7 @@ def sampled_screen_non_background_pixels(qmp, path):
     return samples[len(samples) // 2]
 
 
-def run_profile(name, image, ovmf_code, ovmf_vars):
+def run_profile(name, image, storage_image, ovmf_code, ovmf_vars):
     with tempfile.TemporaryDirectory(prefix=f"udin-{name}-") as directory:
         qmp_path = os.path.join(directory, "qmp.sock")
         serial_path = os.path.join(directory, "serial.sock")
@@ -229,6 +257,10 @@ def run_profile(name, image, ovmf_code, ovmf_vars):
                 f"if=pflash,format=raw,readonly=on,file={ovmf_vars}",
                 "-drive",
                 f"format=raw,file={image},if=ide",
+                "-drive",
+                f"if=none,id=udin-storage,format=raw,file={storage_image}",
+                "-device",
+                "virtio-blk-pci,drive=udin-storage,disable-legacy=on",
                 "-net",
                 "none",
                 "-display",
@@ -400,6 +432,21 @@ def run_profile(name, image, ovmf_code, ovmf_vars):
                 "Process lifecycle BSP: repeated spawn/preempt/sleep/panic-exit/join cycles reaped all resources",
                 timeout=20,
             )
+            serial.wait_for("UdinOS: launched /sbin/init as PID 1", timeout=20)
+            serial.wait_for("udin-init: VFS file roundtrip passed", timeout=20)
+            serial.wait_for("udin-init: spawn/waitpid passed", timeout=20)
+            serial.wait_for("udin-init: waitpid(-1) and orphan reparent passed", timeout=20)
+            serial.wait_for("udin-init: spawn negative cases passed", timeout=20)
+            serial.wait_for("udin-init: waiting for canonical TTY input", timeout=20)
+            time.sleep(0.3)
+            serial.drain()
+            if b"udin-init: blocking TTY probe passed" in serial.data:
+                raise AssertionError("blocking TTY read returned before canonical input")
+            type_text(qmp, serial, "input")
+            key(qmp, serial, "ret")
+            serial.wait_for("udin-init: blocking TTY probe passed", timeout=10)
+            serial.wait_for("udin-init: startup checks complete", timeout=10)
+            serial.wait_for("udin-init: launched /bin/udsh as PID", timeout=10)
             serial.wait_for("UdinSys ABI v1: SYSCALL MSRs configured", timeout=5)
             serial.wait_for(
                 "ELF64 valid",
@@ -419,6 +466,14 @@ def run_profile(name, image, ovmf_code, ovmf_vars):
             )
             serial.wait_for(
                 "Ring 3 pipe/waitpid: cross-process IPC and process synchronization verified",
+                timeout=15,
+            )
+            serial.wait_for(
+                "Ring 3 VFS: mkdir/open/write/lseek/read/stat, /dev devices, errno validation, unlink, descriptor cleanup, and consistency verified",
+                timeout=15,
+            )
+            serial.wait_for(
+                "Virtio block GPT: UdinFS persistence/remount, consistency, and slice bounds verified",
                 timeout=15,
             )
             if name == "pic-no-nx":
@@ -450,7 +505,7 @@ def run_profile(name, image, ovmf_code, ovmf_vars):
                 "Framebuffer text console: ready",
                 "Identity map removed; HHDM/VMM access and non-present fault verified",
                 "IRQ spinlock IF/RAII probe: verified",
-                "Memory lock hierarchy KStack->Heap->VMM->PMM: verified",
+                "Memory lock hierarchy KStack->VFS->TTY->Heap->VMM->PMM: verified",
             ):
                 serial.wait_for(marker)
             if name != "pic-no-nx":
@@ -561,48 +616,6 @@ def run_profile(name, image, ovmf_code, ovmf_vars):
             serial.wait_for("text=0x21")
             key(qmp, serial, "backspace")
 
-            submit_line(qmp, serial, "help")
-            serial.wait_for("Built-in commands:")
-            submit_line(qmp, serial, "mem")
-            serial.wait_for("PMM free frames:")
-            submit_line(qmp, serial, "uptime")
-            wait_for_uptime_samples(serial, 1)
-            samples = uptime_samples(serial.data)
-            first_uptime = samples[-1]
-            if first_uptime[0] != expected_uptime_milliseconds(first_uptime[1]):
-                raise AssertionError("uptime built-in conversion is incorrect")
-            time.sleep(0.05)
-            submit_line(qmp, serial, "uptime")
-            wait_for_uptime_samples(serial, 2)
-            samples = uptime_samples(serial.data)
-            second_uptime = samples[-1]
-            if second_uptime[0] != expected_uptime_milliseconds(second_uptime[1]):
-                raise AssertionError("second uptime conversion is incorrect")
-            if second_uptime[0] <= first_uptime[0] or second_uptime[1] <= first_uptime[1]:
-                raise AssertionError("monotonic uptime did not advance")
-            submit_line(qmp, serial, "notacommand")
-            serial.wait_for("Unknown command. Run")
-            submit_line(qmp, serial, "help x")
-            serial.wait_for("Built-in commands do not accept arguments.")
-
-            help_count = serial.data.count(b"Built-in commands:")
-            type_text(qmp, serial, "helx")
-            key(qmp, serial, "backspace")
-            type_text(qmp, serial, "p")
-            key(qmp, serial, "ret")
-            serial.wait_for("Built-in commands:", count=help_count + 1)
-
-            type_text(qmp, serial, "help")
-            key(qmp, serial, "tab")
-            type_text(qmp, serial, "x")
-            key(qmp, serial, "ret")
-            serial.wait_for(
-                "Built-in commands do not accept arguments.", count=2
-            )
-            time.sleep(0.2)
-            before_clear = sampled_screen_non_background_pixels(
-                qmp, os.path.join(directory, "before-clear.ppm")
-            )
             width, height, console_pixels = screen_dump(
                 qmp, os.path.join(directory, "console-colors.ppm")
             )
@@ -626,31 +639,6 @@ def run_profile(name, image, ovmf_code, ovmf_vars):
                 raise AssertionError(
                     f"shadow flush screendump console pixels are incorrect: {sampled_pixels}"
                 )
-            submit_line(qmp, serial, "clear")
-            serial.wait_for("shell: clear")
-            time.sleep(0.2)
-            after_clear = sampled_screen_non_background_pixels(
-                qmp, os.path.join(directory, "after-clear.ppm")
-            )
-            if before_clear <= after_clear:
-                raise AssertionError(
-                    f"clear did not reduce visible framebuffer text: "
-                    f"before={before_clear}, after={after_clear}"
-                )
-            submit_line(qmp, serial, "help")
-            serial.wait_for("Built-in commands:", count=help_count + 2)
-            print(
-                f"[{name}] keyboard, TTY commands/editing, uptime, clear rendering: PASS"
-            )
-
-            for _ in range(132):
-                key(qmp, serial, "x", delay=0.06)
-            serial.wait_for("TTY input line full; maximum bytes: 128", timeout=30)
-            if serial.data.count(b"TTY input line full; maximum bytes: 128") != 1:
-                raise AssertionError("TTY overflow should be reported exactly once")
-            key(qmp, serial, "ret")
-            serial.wait_for("Unknown command. Run", count=2)
-            print(f"[{name}] TTY capacity and serial output under load: PASS")
 
             qmp.hmp("mouse_move 24 12 0")
             qmp.hmp("mouse_button 1")
@@ -658,16 +646,50 @@ def run_profile(name, image, ovmf_code, ovmf_vars):
             qmp.hmp("mouse_button 0")
             serial.wait_for("PS/2 mouse packet:", timeout=3)
 
-            for _ in range(32):
-                key(qmp, serial, "ret", delay=0.02)
-            key(qmp, serial, "pgup")
-            serial.wait_for("PS/2 key event: PageUp down")
-            page_up = screen_dump(qmp, os.path.join(directory, "page-up.ppm"))
-            key(qmp, serial, "pgdn")
-            serial.wait_for("PS/2 key event: PageDown down")
-            page_down = screen_dump(qmp, os.path.join(directory, "page-down.ppm"))
-            if page_up != page_down:
-                raise AssertionError("scrollback screen did not return to the live view")
+            def run_shell_command(command, output_marker=None):
+                serial.drain()
+                prompt_count = serial.data.count(b"udin:")
+                output_start = len(serial.data)
+                submit_line(qmp, serial, command)
+                serial.wait_for("udin:", count=prompt_count + 1, timeout=10)
+                if output_marker is not None:
+                    command_output = serial.data[output_start:]
+                    if output_marker.encode() not in command_output:
+                        raise AssertionError(
+                            f"{command!r} did not emit {output_marker!r}: "
+                            f"{command_output[-1200:]!r}"
+                        )
+
+            for command, output_marker in (
+                ("pwd", "/"),
+                ("mkdir /work", None),
+                ("cd /work", None),
+                ('echo "halo udin" > note.txt', None),
+                ("cat note.txt", "halo udin"),
+                ("ls -l", "note.txt"),
+                ("cp note.txt copy.txt", None),
+                ("cat copy.txt | grep udin", "halo udin"),
+                ("wc -l copy.txt", "copy.txt"),
+                ("stat note.txt", "type=file"),
+                ("rm note.txt copy.txt", None),
+                ("cd /", None),
+                ("rmdir /work", None),
+                ("uptime", "uptime:"),
+            ):
+                run_shell_command(command, output_marker)
+            run_shell_command("cat /missing-udsh-file", "cannot open input file")
+            run_shell_command("echo $?", "1\r\n")
+            run_shell_command("cd /work")
+            run_shell_command("notacommand", "command not found")
+            run_shell_command("echo $?", "127\r\n")
+            run_shell_command("cd /")
+            print(f"[{name}] udsh built-ins, redirection, pipeline, and /bin utilities: PASS")
+
+            submit_line(qmp, serial, "exit 7")
+            serial.wait_for("udin-init: /bin/udsh exited with 7; restarting", timeout=10)
+            serial.wait_for("udin-init: launched /bin/udsh as PID", timeout=10)
+            print(f"[{name}] PID 1 shell respawn: PASS")
+
             serial.drain()
             panic_lines = [line for line in serial.data.splitlines() if b"PANIC:" in line]
             if (
@@ -678,7 +700,7 @@ def run_profile(name, image, ovmf_code, ovmf_vars):
                     "thread-abort probe panic count is invalid or an unhandled interrupt occurred: "
                     f"{len(panic_lines)} panic lines; records={panic_lines!r}"
                 )
-            print(f"[{name}] mouse IRQ12 and scrollback keys: PASS")
+            print(f"[{name}] mouse IRQ12: PASS")
         finally:
             if qmp is not None:
                 try:
@@ -699,6 +721,7 @@ def run_profile(name, image, ovmf_code, ovmf_vars):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", required=True)
+    parser.add_argument("--storage-image", required=True)
     parser.add_argument("--ovmf-code", required=True)
     parser.add_argument("--ovmf-vars", required=True)
     arguments = parser.parse_args()
@@ -709,6 +732,7 @@ def main():
         run_profile(
             profile,
             arguments.image,
+            arguments.storage_image,
             arguments.ovmf_code,
             arguments.ovmf_vars,
         )

@@ -20,6 +20,18 @@ pub const SYS_PIPE: u64 = 7;
 pub const SYS_READ: u64 = 8;
 pub const SYS_CLOSE: u64 = 9;
 pub const SYS_WAITPID: u64 = 10;
+pub const SYS_OPEN: u64 = 11;
+pub const SYS_LSEEK: u64 = 12;
+pub const SYS_MKDIR: u64 = 13;
+pub const SYS_UNLINK: u64 = 14;
+pub const SYS_STAT: u64 = 15;
+pub const SYS_SPAWN: u64 = 16;
+pub const SYS_GETPPID: u64 = 17;
+pub const SYS_RMDIR: u64 = 18;
+pub const SYS_READDIR: u64 = 19;
+pub const SYS_UPTIME_MS: u64 = 20;
+pub const SYS_SPAWN_STDIO: u64 = 21;
+pub const SPAWN_STDIO_INHERIT: i64 = -1;
 
 pub const EINVAL: i64 = 22;
 pub const EFAULT: i64 = 14;
@@ -29,6 +41,16 @@ pub const EDOM: i64 = 33;
 pub const EBADF: i64 = 9;
 pub const EPIPE: i64 = 32;
 pub const ENFILE: i64 = 23;
+pub const ENOENT: i64 = 2;
+pub const ECHILD: i64 = 10;
+pub const EEXIST: i64 = 17;
+pub const EISDIR: i64 = 21;
+pub const ENOTDIR: i64 = 20;
+pub const ENOSPC: i64 = 28;
+pub const EROFS: i64 = 30;
+pub const EACCES: i64 = 13;
+pub const EBUSY: i64 = 16;
+pub const EAGAIN: i64 = 11;
 
 pub const USER_PAGE_FAULT_EXIT_CODE: i32 = -(EFAULT as i32);
 pub const USER_ILLEGAL_EXIT_CODE: i32 = -(EINVAL as i32);
@@ -69,6 +91,17 @@ pub enum SyscallNumber {
     Read = SYS_READ,
     Close = SYS_CLOSE,
     WaitPid = SYS_WAITPID,
+    Open = SYS_OPEN,
+    Lseek = SYS_LSEEK,
+    Mkdir = SYS_MKDIR,
+    Unlink = SYS_UNLINK,
+    Stat = SYS_STAT,
+    Spawn = SYS_SPAWN,
+    GetPpid = SYS_GETPPID,
+    Rmdir = SYS_RMDIR,
+    Readdir = SYS_READDIR,
+    UptimeMs = SYS_UPTIME_MS,
+    SpawnStdio = SYS_SPAWN_STDIO,
 }
 
 impl SyscallNumber {
@@ -85,9 +118,32 @@ impl SyscallNumber {
             SYS_READ => Some(Self::Read),
             SYS_CLOSE => Some(Self::Close),
             SYS_WAITPID => Some(Self::WaitPid),
+            SYS_OPEN => Some(Self::Open),
+            SYS_LSEEK => Some(Self::Lseek),
+            SYS_MKDIR => Some(Self::Mkdir),
+            SYS_UNLINK => Some(Self::Unlink),
+            SYS_STAT => Some(Self::Stat),
+            SYS_SPAWN => Some(Self::Spawn),
+            SYS_GETPPID => Some(Self::GetPpid),
+            SYS_RMDIR => Some(Self::Rmdir),
+            SYS_READDIR => Some(Self::Readdir),
+            SYS_UPTIME_MS => Some(Self::UptimeMs),
+            SYS_SPAWN_STDIO => Some(Self::SpawnStdio),
             _ => None,
         }
     }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpawnStdioOptions {
+    pub path_ptr: u64,
+    pub path_len: u64,
+    pub argv_ptr: u64,
+    pub argc: u64,
+    pub envp_ptr: u64,
+    pub envc: u64,
+    pub stdio_fds: [i64; 3],
 }
 
 pub const fn error(errno: i64) -> i64 {
@@ -159,10 +215,12 @@ pub enum VmaError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Descriptor {
     Null,
+    Console,
     Stdout,
     Stderr,
     PipeReader(u16),
     PipeWriter(u16),
+    VfsFile(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,9 +241,21 @@ impl DescriptorTable {
     }
 
     pub fn initialize_standard(&mut self) {
-        self.entries[0] = Some(Descriptor::Null);
+        self.entries[0] = Some(Descriptor::Console);
         self.entries[1] = Some(Descriptor::Stdout);
         self.entries[2] = Some(Descriptor::Stderr);
+    }
+
+    pub fn set_standard(&mut self, descriptors: [Descriptor; 3]) {
+        for (slot, descriptor) in self.entries[..3].iter_mut().zip(descriptors) {
+            *slot = Some(descriptor);
+        }
+    }
+
+    pub fn inherit_standard(&self) -> Self {
+        let mut child = Self::new();
+        child.entries[..3].copy_from_slice(&self.entries[..3]);
+        child
     }
 
     pub fn get(&self, descriptor: u64) -> Result<Descriptor, DescriptorError> {
@@ -205,6 +275,22 @@ impl DescriptorTable {
             .ok_or(DescriptorError::Capacity)?;
         self.entries[index] = Some(descriptor);
         Ok(index as u64)
+    }
+
+    pub fn replace(
+        &mut self,
+        descriptor: u64,
+        value: Descriptor,
+    ) -> Result<Descriptor, DescriptorError> {
+        let index = usize::try_from(descriptor).map_err(|_| DescriptorError::InvalidDescriptor)?;
+        let entry = self
+            .entries
+            .get_mut(index)
+            .ok_or(DescriptorError::InvalidDescriptor)?;
+        let previous = entry
+            .replace(value)
+            .ok_or(DescriptorError::InvalidDescriptor)?;
+        Ok(previous)
     }
 
     pub fn allocate_pair(
@@ -240,6 +326,28 @@ impl DescriptorTable {
 
     pub fn take_all(&mut self) -> [Option<Descriptor>; MAX_DESCRIPTORS] {
         core::mem::replace(&mut self.entries, [None; MAX_DESCRIPTORS])
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct UdinStat {
+    pub inode: u64,
+    pub size: u64,
+    pub mode: u32,
+    pub file_type: u32,
+}
+
+impl UdinStat {
+    pub const BYTE_SIZE: usize = 24;
+
+    pub fn to_bytes(self) -> [u8; Self::BYTE_SIZE] {
+        let mut bytes = [0; Self::BYTE_SIZE];
+        bytes[..8].copy_from_slice(&self.inode.to_le_bytes());
+        bytes[8..16].copy_from_slice(&self.size.to_le_bytes());
+        bytes[16..20].copy_from_slice(&self.mode.to_le_bytes());
+        bytes[20..24].copy_from_slice(&self.file_type.to_le_bytes());
+        bytes
     }
 }
 
@@ -310,6 +418,10 @@ impl PipeState {
 
     pub fn open_reader(&mut self) {
         self.readers = self.readers.saturating_add(1);
+    }
+
+    pub fn open_writer(&mut self) {
+        self.writers = self.writers.saturating_add(1);
     }
 
     pub fn close_writer(&mut self) {
@@ -493,11 +605,51 @@ mod tests {
             SyscallNumber::from_raw(SYS_WAITPID),
             Some(SyscallNumber::WaitPid)
         );
-        assert_eq!(SyscallNumber::from_raw(11), None);
+        assert_eq!(SyscallNumber::from_raw(SYS_OPEN), Some(SyscallNumber::Open));
+        assert_eq!(
+            SyscallNumber::from_raw(SYS_LSEEK),
+            Some(SyscallNumber::Lseek)
+        );
+        assert_eq!(
+            SyscallNumber::from_raw(SYS_MKDIR),
+            Some(SyscallNumber::Mkdir)
+        );
+        assert_eq!(
+            SyscallNumber::from_raw(SYS_UNLINK),
+            Some(SyscallNumber::Unlink)
+        );
+        assert_eq!(SyscallNumber::from_raw(SYS_STAT), Some(SyscallNumber::Stat));
+        assert_eq!(
+            SyscallNumber::from_raw(SYS_SPAWN),
+            Some(SyscallNumber::Spawn)
+        );
+        assert_eq!(
+            SyscallNumber::from_raw(SYS_GETPPID),
+            Some(SyscallNumber::GetPpid)
+        );
+        assert_eq!(
+            SyscallNumber::from_raw(SYS_RMDIR),
+            Some(SyscallNumber::Rmdir)
+        );
+        assert_eq!(
+            SyscallNumber::from_raw(SYS_READDIR),
+            Some(SyscallNumber::Readdir)
+        );
+        assert_eq!(
+            SyscallNumber::from_raw(SYS_UPTIME_MS),
+            Some(SyscallNumber::UptimeMs)
+        );
+        assert_eq!(
+            SyscallNumber::from_raw(SYS_SPAWN_STDIO),
+            Some(SyscallNumber::SpawnStdio)
+        );
+        assert_eq!(core::mem::size_of::<SpawnStdioOptions>(), 72);
+        assert_eq!(SyscallNumber::from_raw(22), None);
         assert_eq!(error(EINVAL), -22);
         assert_eq!(error(EFAULT), -14);
         assert_eq!(error(ENOMEM), -12);
         assert_eq!(error(ENOSYS), -38);
+        assert_eq!(error(ECHILD), -10);
         assert_eq!(USER_PAGE_FAULT_EXIT_CODE, -14);
         assert_eq!(USER_ILLEGAL_EXIT_CODE, -22);
         assert_eq!(USER_DIVIDE_EXIT_CODE, -33);
@@ -612,9 +764,14 @@ mod tests {
     fn descriptor_table_allocates_standard_and_pipe_pair() {
         let mut table = DescriptorTable::new();
         table.initialize_standard();
-        assert_eq!(table.get(0), Ok(Descriptor::Null));
+        assert_eq!(table.get(0), Ok(Descriptor::Console));
         assert_eq!(table.get(1), Ok(Descriptor::Stdout));
         assert_eq!(table.get(2), Ok(Descriptor::Stderr));
+        let inherited = table.inherit_standard();
+        assert_eq!(inherited.get(0), Ok(Descriptor::Console));
+        assert_eq!(inherited.get(1), Ok(Descriptor::Stdout));
+        assert_eq!(inherited.get(2), Ok(Descriptor::Stderr));
+        assert_eq!(inherited.get(3), Err(DescriptorError::InvalidDescriptor));
         assert_eq!(
             table.allocate_pair(Descriptor::PipeReader(7), Descriptor::PipeWriter(7)),
             Ok([3, 4])
@@ -622,6 +779,28 @@ mod tests {
         assert_eq!(table.close(3), Ok(Descriptor::PipeReader(7)));
         assert_eq!(table.close(4), Ok(Descriptor::PipeWriter(7)));
         assert_eq!(table.close(3), Err(DescriptorError::InvalidDescriptor));
+        let reserved = table.allocate(Descriptor::Null).unwrap();
+        assert_eq!(
+            table.replace(reserved, Descriptor::VfsFile(0x1_0000)),
+            Ok(Descriptor::Null)
+        );
+        assert_eq!(table.get(reserved), Ok(Descriptor::VfsFile(0x1_0000)));
+    }
+
+    #[test]
+    fn descriptor_table_enforces_capacity_and_reuses_closed_slots() {
+        let mut table = DescriptorTable::new();
+        table.initialize_standard();
+        let descriptors: Vec<_> = (3..MAX_DESCRIPTORS)
+            .map(|_| table.allocate(Descriptor::Null).unwrap())
+            .collect();
+        assert_eq!(descriptors.len(), MAX_DESCRIPTORS - 3);
+        assert_eq!(
+            table.allocate(Descriptor::Null),
+            Err(DescriptorError::Capacity)
+        );
+        assert_eq!(table.close(7), Ok(Descriptor::Null));
+        assert_eq!(table.allocate(Descriptor::VfsFile(42)), Ok(7));
     }
 
     #[test]

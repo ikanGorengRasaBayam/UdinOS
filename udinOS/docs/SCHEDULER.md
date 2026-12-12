@@ -63,7 +63,8 @@ untuk argumen, dan `RAX` untuk hasil. `IA32_EFER.SCE`, `STAR`, `LSTAR`, dan
 dan berpindah ke stack per-CPU; return memakai `IRETQ` dengan frame yang
 dibangun kernel. IRQ/exception dari Ring 3 juga menukar GS berdasarkan CPL.
 `GETPID`, `WRITE`, `YIELD`, `SLEEP_MS`, `EXIT`, `MMAP`, `MUNMAP`, `PIPE`,
-`READ`, `CLOSE`, dan `WAITPID` aktif. Pointer divalidasi per halaman dan
+`READ`, `CLOSE`, `WAITPID`, `OPEN`, `LSEEK`, `MKDIR`, `UNLINK`, dan `STAT`
+aktif. Pointer divalidasi per halaman dan
 disalin melalui HHDM. Return syscall murni memakai `SYSRETQ`; `IRETQ`
 dipertahankan untuk entry awal dan context dari interrupt/preemption.
 Exception CPL 3 (`#PF`, `#GP`, `#UD`, `#DE`) tidak lagi fatal: scheduler
@@ -105,8 +106,9 @@ handler melanjutkan epilog dan `iretq` memulihkan konteks interrupt asli.
 lock rank 0. Hook preemption hanya berjalan setelah EOI dan memeriksa IF mati,
 depth nol, dan rank aktif nol sebelum mengambil scheduler lock. Jika pemeriksaan
 gagal, `need_resched` tertunda sampai tick aman berikutnya. Scheduler lock dan
-semua lock lain dilepas sebelum context switch atau pelepasan stack. Dengan
-demikian transisi tetap mematuhi `KStack -> Heap -> VMM -> PMM`.
+semua lock lain dilepas sebelum context switch atau pelepasan stack. Lock
+ranked mengikuti `KStack -> VFS -> TTY -> Heap -> VMM -> PMM`; dispatcher
+melepaskan scheduler lock sebelum memasuki VFS.
 
 ## Sleep, wait queue, dan reaping
 

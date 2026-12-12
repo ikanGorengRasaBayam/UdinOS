@@ -64,6 +64,9 @@ pub(crate) fn execute_line(input: &str, framebuffer_console_ready: &mut bool) {
                 "Built-in commands do not accept arguments.\n",
             );
         }
+        Err(_) => {
+            write_output(framebuffer_console_ready, "Command syntax is invalid.\n");
+        }
     }
 }
 

@@ -81,9 +81,10 @@ fallback storage remain mapped, and there is no general task-stack allocator.
 MMIO cache updates split huge leaves only where needed; other HHDM regions
 retain the broad inherited mapping policy. UEFI PAL-code cache policy follows
 descriptor capability; other unclassified UEFI reserved/device ranges remain
-inherited. PCI scanning outside segment 0, expansion ROM BARs, and PCI drivers
-are not implemented. CR0.WP is enabled; EFER.NXE is enabled when supported. The
-bounded heap described below does not grow dynamically. The framebuffer
+inherited. The modern-capability Virtio block driver is the only PCI device
+driver; NVMe, AHCI/SATA, xHCI/USB-MSC, other PCI segments, and expansion ROM
+BARs are not implemented. CR0.WP is enabled; EFER.NXE is enabled when supported.
+The bounded heap described below does not grow dynamically. The framebuffer
 mapping is rejected if its
 page-rounded range overflows, falls outside the HHDM, or overlaps PMM-managed
 RAM; such a mapping failure halts boot rather than advertising a usable
