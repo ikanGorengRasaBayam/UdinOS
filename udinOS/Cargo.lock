@@ -20,9 +20,11 @@ dependencies = [
  "udin-pci",
  "udin-scheduler",
  "udin-shell",
+ "udin-storage",
  "udin-terminal",
  "udin-ubp",
  "udin-udinsys",
+ "udin-vfs",
 ]
 
 [[package]]
@@ -48,6 +50,17 @@ name = "udin-shell"
 version = "0.1.0"
 
 [[package]]
+name = "udin-storage"
+version = "0.1.0"
+
+[[package]]
+name = "udin-storage-image"
+version = "0.1.0"
+dependencies = [
+ "udin-storage",
+]
+
+[[package]]
 name = "udin-terminal"
 version = "0.1.0"
 
@@ -57,6 +70,10 @@ version = "0.1.0"
 
 [[package]]
 name = "udin-udinsys"
+version = "0.1.0"
+
+[[package]]
+name = "udin-vfs"
 version = "0.1.0"
 
 [[package]]

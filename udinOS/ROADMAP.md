@@ -98,15 +98,16 @@ tersedia.
   kelas slab 16 B–2 KiB, alokasi rentang halaman first-fit untuk layout besar,
   `GlobalAlloc`, guard page, serta penggunaan teruji `Box`/`Vec`/`Arc`/
   `BTreeMap`. Heap dan allocator frame memakai `InterruptSpinLock`; perubahan
-  PMM/VMM/heap/stack mengikuti rank `KStack -> Heap -> VMM -> PMM`.
+  PMM/VMM/heap/stack mengikuti rank
+  `KStack -> VFS -> TTY -> Heap -> VMM -> PMM`.
   Allocator stack dinamis berkapasitas 64 slot dengan guard page, rollback,
   generation handle, dan pinning permanen ke CPU hanya setelah backing sukses;
   reservasi batal/rollback tuntas tidak menghabiskan kapasitas CPU lain.
   QEMU empat/delapan CPU menjalankan siklus alokasi heap dan stack secara
   serentak di AP. Ini bukan buddy allocator atau allocator virtual yang dapat
   tumbuh; migrasi stack lintas-CPU dan shootdown TLB umum belum tersedia.
-  Driver PCI, pemindaian segmen nonzero, serta expansion ROM BAR tetap belum
-  tersedia.
+  Driver PCI selain Virtio block, pemindaian segmen nonzero, serta expansion
+  ROM BAR tetap belum tersedia.
 - **Framebuffer — handoff GOP dan boot splash tersedia.** Bootloader
   memvalidasi mode aktif; kernel memakai UC sebagai default dan hanya memilih
   WC jika seluruh descriptor MMIO framebuffer mengiklankan capability itu serta
@@ -119,8 +120,8 @@ tersedia.
   QEMU screendump memeriksa piksel header/accent/body, clear, dan pemulihan
   tampilan live setelah PageUp/PageDown; startup flush ditandai melalui serial.
   Validasi `make qemu-test` lulus pada profil single-vCPU APIC/NX,
-  APIC `-smp 4`, APIC `-smp 8`, dan PIC/no-NX; `make test` meluluskan 138
-  host tests serta formatting check.
+  APIC `-smp 4`, APIC `-smp 8`, PIC/no-NX, dan KVM `-smp 4` bila tersedia;
+  `make test` meluluskan 184 host tests serta formatting check.
   `make run`/`run-gui` mendukung `QEMU_SMP`; KVM dan `-cpu host` otomatis
   dipakai bila `/dev/kvm` tersedia, dengan fallback TCG dan override
   `QEMU_ACCEL=`. Diagnosis KVM menemukan AP fault pada far jump long mode:
@@ -132,9 +133,10 @@ tersedia.
   berbatas, tanpa ketergantungan IRQ0. KVM 1/4/8 vCPU mencapai idle; profil 4/8
   meluluskan AP startup, IPI lintas CPU, gate mutasi VMM, dan stress alokasi
   32 siklus per AP. KVM 8-vCPU lulus pada host ini dengan peringatan QEMU
-  bahwa KVM merekomendasikan maksimum 4 vCPU. `make test` (138 host tests),
+  bahwa KVM merekomendasikan maksimum 4 vCPU. `make test` (184 host tests),
   formatting, dan seluruh matriks `make qemu-test` lulus; matriks CI tetap
-  memakai TCG agar hasil host-independen.
+  memakai TCG agar hasil host-independen, dengan KVM SMP 4 ditambahkan jika
+  `/dev/kvm` tersedia.
   Kernel menampilkan splash statis lalu
   console teks jika metadata valid. Console menerima teks PS/2
   Set 1 dan mendukung wrap, backspace, newline, tab, serta scroll baris yang
@@ -145,22 +147,32 @@ tersedia.
   unsupported/unavailable tidak menghalangi boot. ANSI mendukung SGR warna/
   bold/reset, erase line/screen, serta cursor position/movement CSI `H`/`f`,
   `A`-`D`, `G`, dan `d`; extended color belum tersedia. Baris TTY diproses oleh
-  built-in command dispatcher kernel
-  `help`, `clear`, `mem`, dan `uptime`; parser `no_std` diuji pada host.
+  built-in command dispatcher kernel `help`, `clear`, `mem`, dan `uptime`
+  menjadi fallback; setelah `/bin/udsh` aktif, input TTY dikonsumsi user-space.
+  Parser `no_std` diuji pada host.
   `uptime` menggunakan clock monotonic dari PIT IRQ0 pada mode APIC maupun PIC,
-  dengan resolusi kira-kira 10 ms. Ini belum
-  merupakan shell umum: belum ada argumen command, program, atau proses.
-- Scheduler kooperatif kernel thread tahap 6.1 kini berjalan hanya pada BSP;
-  AP tetap parkir. Proses, user-space, syscall, storage/UdinFS, networking,
-  shell user-space, dan GUI belum tersedia.
-- `make test` menjalankan host unit test bootloader map sizing, UBP, PMM dan
-  heap, input, PCI BAR decoding, shell parser, dan terminal. `make qemu-test`
-  membangun image lalu menjalankan QMP boot/interaksi untuk single-vCPU APIC,
+  dengan resolusi kira-kira 10 ms. `libudin`, `udin-init`, `udsh`, dan
+  utilitas `/bin` kini tersedia sebagai user-space dasar.
+- Scheduler, proses, syscall, dan Ring 3 tahap 6-7 kini berjalan pada BSP;
+  AP tetap parkir. Storage Milestone 8.1-8.3 menyediakan BlockDevice,
+  validator GPT, pembatas partisi, Virtio block, format/check UdinFS v1,
+  cache berurutan, operasi file/direktori, serta mount/remount probe. Tahap 9
+  kini mengintegrasikan VFS root `/`, `/dev`, descriptor file per proses, dan
+  syscall file dasar; `/sys`, permission file, networking, dan GUI belum
+  tersedia.
+- `make test` menjalankan 201 host tests root/shared dan 6 `libudin` tests:
+  bootloader map sizing, UBP, PMM/heap, input, PCI, storage/GPT/UdinFS, shell
+  parser, terminal, ABI/VFS, allocator, environment, path, dan flag parser.
+  `make qemu-test` membangun boot image dan GPT storage image termasuk
+  `/sbin/init`, `/bin/udsh`, serta utilitas `/bin`, lalu
+  menjalankan QMP boot/interaksi untuk single-vCPU APIC,
   empat- dan delapan-vCPU AP startup, serta PIC/no-NX, termasuk keyboard/TTY,
-  clear framebuffer, COM1 RX, mouse, scrollback key events, framebuffer pixel
-  samples, dan boot probes. Matriks QEMU memakai emulasi software; target
-  interaktif memilih KVM hanya bila `/dev/kvm` dapat diakses dan dapat
-  dijalankan secara eksplisit dengan `QEMU_ACCEL=`.
+  shell built-ins, redirection/pipeline, utilitas harian, `$?`, PID 1 respawn,
+  COM1 RX, mouse, framebuffer pixel samples, boot probes, init/spawn/waitpid,
+  blocking TTY, dan uji GPT/Virtio block. Matriks mencakup APIC/NX,
+  SMP 4/8, PIC/no-NX, serta KVM SMP 4 bila `/dev/kvm` dapat diakses; target
+  interaktif juga memilih KVM secara otomatis dan dapat dipaksa memakai TCG
+  dengan `QEMU_ACCEL=`.
 
 **Titik lanjut:** perluas klasifikasi cache ke reserved/device ranges lain
 hanya dengan kontrak kepemilikan dan capability yang dapat dibuktikan; jangan
@@ -594,9 +606,14 @@ tercakup.
   capability/interrupt. Ukuran/rentang MSI-X diverifikasi terhadap BAR yang
   telah diukur. QEMU memvalidasi format metadata dan menolak data malformed.
   Profil APIC menguji MSI dan MSI-X metadata dari root port virtual; MSI/MSI-X
-  tidak diaktifkan. Routing/enabling MSI/MSI-X dan DMA belum diimplementasikan.
+  tidak diaktifkan. Virtio block memakai DMA polling dengan bounce buffer;
+  DMA generik dan routing/enabling MSI/MSI-X belum diimplementasikan.
 - Pertahankan serial, PS/2, timer, dan RTC sebagai driver awal; tambahkan
   framebuffer/GOP dan Virtio sesuai kebutuhan QEMU.
+- Milestone 8.1 menyediakan kontrak block dan Virtio block untuk QEMU. Driver
+  fisik yang direncanakan: NVMe untuk PCIe, AHCI/SATA untuk disk SATA, dan
+  xHCI/USB-MSC untuk storage USB. Ketiganya belum tersedia dan akan memakai
+  kontrak `BlockDevice` yang sama.
 - Uji kegagalan inisialisasi: perangkat tidak dikenal atau konfigurasi tidak
   didukung tidak boleh menyebabkan IRQ liar.
 
@@ -725,38 +742,90 @@ terdokumentasi. **Status: terpenuhi untuk scope BSP saat ini.**
   Detail ABI ada di [`docs/UDINSYS_ABI.md`](docs/UDINSYS_ABI.md), lifecycle di
   [`docs/SCHEDULER.md`](docs/SCHEDULER.md), dan mapping di
   [`docs/MEMORY_MANAGEMENT.md`](docs/MEMORY_MANAGEMENT.md).
-- **Milestone berikutnya 8.1:** driver block Virtio dan API block/cache
-  sebelum UdinFS.
-- Tambahkan IPC dasar jika diperlukan oleh init dan layanan.
-
 **Gate Tahap 7:** program uji ELF64 berjalan di Ring 3, tidak dapat mengakses
 memori kernel, syscall memvalidasi argumen, dan program dapat exit tanpa
-merusak proses lain. **Gate Tahap 7 terpenuhi** oleh Milestone 7.1-7.3;
-layanan user-space, VFS, dan storage masuk tahap berikutnya.
+merusak proses lain. **Gate Tahap 7 terpenuhi** oleh Milestone 7.1-7.3.
+Runtime/init user-space diselesaikan pada Tahap 11; integrasi UdinFS dengan VFS
+diselesaikan dan diverifikasi pada Tahap 9.
 
 ### 8. Block Storage dan UdinFS
 
-- Mulai dari driver block Virtio untuk QEMU dan API block/cache.
-- Validasi GPT dan batas partisi sebelum membaca/menulis.
-- Spesifikasikan format UdinFS sebelum implementasi: layout, metadata,
-  konsistensi, dan perilaku saat mati mendadak.
-- Implementasikan operasi file/direktori, formatter, pemeriksa filesystem,
-  lalu journaling/recovery setelah format dasar teruji.
+- **Milestone 8.1 — BlockDevice, Virtio block, dan validator GPT: lulus.**
+  Storage dipisahkan dari driver melalui API LBA 64-bit dan
+  `PartitionSliceDevice` ber-batas eksklusif. Driver Virtio menggunakan
+  virtqueue split DMA PMM, bounce page, polling berbatas, dan flush; PCI BAR
+  di atas batas HHDM 512 GiB memakai alias UC khusus. Validator no_std
+  memeriksa Protective MBR, CRC32 header/entry, batas usable LBA, dan overlap.
+  Probe QEMU menulis, flush, membaca ulang sektor UdinFS, dan menolak akses di
+  luar partisi. Gate tervalidasi oleh 172 host tests, build kernel, serta
+  matriks QEMU APIC/NX 1-vCPU, SMP 4/8, PIC/no-NX, dan KVM SMP 4. Detail
+  kontrak tersedia di
+  [`docs/STORAGE.md`](docs/STORAGE.md).
+- **Milestone 8.2 — Spesifikasi UdinFS v1, BlockCache, formatter, dan
+  consistency checker: lulus.** Dokumen
+  [`docs/UDINFS.md`](docs/UDINFS.md) mengunci layout little-endian 4 KiB,
+  superblock utama/cadangan, bitmap, tabel inode, extent, CRC32, dan batas
+  durability tanpa journaling. `shared/storage` menyediakan serialisasi byte
+  eksplisit, pemetaan logical-to-physical extent, validasi geometri dan
+  superblock, `format_udinfs`, `check_udinfs`, serta cache tetap 64 blok
+  dengan flush berurutan Data → Metadata → Superblock. Host tests memeriksa
+  ukuran/layout record, extent terfragmentasi, kerusakan CRC/geometri/backup,
+  bitmap kehilangan/alokasi yatim/ganda, dan urutan flush.
+- **Verifikasi Milestone 8.2:** `cargo fmt --all -- --check`, `make test`
+  (184 host tests), `make build`, serta `make qemu-test` lulus. Matriks
+  mencakup APIC/NX single-vCPU, APIC SMP 4/8, PIC/no-NX, dan KVM SMP 4 bila
+  tersedia. QEMU memverifikasi boot serta probe GPT/Virtio block dan isolasi
+  partisi; formatter/checker/cache UdinFS saat ini diuji melalui host tests,
+  belum melalui operasi filesystem di QEMU.
+- **Milestone 8.3 — Operasi filesystem penuh: lulus.** `UdinFs` menyediakan
+  mount/sync/unmount, alokasi inode
+  dan extent, path resolution, `mkdir`/`readdir`/`rmdir`, create/read/write/
+  append/truncate/unlink, serta checker pasca-operasi. Host tests mencakup
+  siklus format-mount-multi-block-write-remount-read-cleanup-check, batas nama
+  dan kapasitas, limit tujuh extent, disk penuh, dan kegagalan flush metadata.
+  Probe kernel memformat hanya partisi kosong, menjalankan file persistence
+  >8 KiB, remount/readback, cleanup, checker, dan pemeriksaan batas partisi.
+  Disk uji menyelaraskan ukuran partisi ke blok 4096 byte. Verifikasi penuh
+  `cargo fmt --all -- --check`, `make test` (188 host tests), `make build`,
+  dan `make qemu-test` lulus untuk APIC/NX 1-vCPU, APIC SMP 4/8, PIC/no-NX,
+  serta KVM SMP 4. Integrasi VFS diselesaikan pada Tahap 9; operasi overwrite
+  in-place dan batch metadata tidak memperoleh atomicity/crash recovery tanpa
+  journaling.
+- Rencana backend fisik Tahap 5/8: NVMe, AHCI/SATA, dan xHCI/USB-MSC; belum
+  diimplementasikan.
 
-**Gate:** format, mount, operasi baca/tulis, remount, dan pemeriksaan konsistensi
-berhasil pada disk image; tes kerusakan/crash tidak menghasilkan klaim recovery
-yang belum dibuktikan.
+**Gate Tahap 8 terpenuhi:** Milestone 8.1-8.3 lulus, termasuk persistence,
+remount, operasi filesystem, checker, dan batas partisi pada matriks QEMU
+APIC/NX 1-vCPU, SMP 4/8, PIC/no-NX, serta KVM SMP 4. Tanpa journaling,
+recovery setelah mati mendadak tidak dijanjikan; VFS tidak menambah journaling
+atau crash recovery.
 
 ### 9. VFS dan Layanan Sistem
 
-- Integrasikan pipe dan descriptor per proses yang sudah ada ke VFS.
-- Tambahkan mount table, `/dev`, dan `/sys` secara
-bertahap.
-- Implementasikan layanan dasar untuk logging, waktu, perangkat, storage, dan
-supervisi proses sesuai kebutuhan nyata.
-
-**Gate:** aplikasi memakai API file yang konsisten; mount dan descriptor
-memiliki aturan lifecycle dan error yang teruji.
+- **Gate Tahap 9 terpenuhi.** Crate `shared/vfs` menyediakan normalisasi path,
+  longest-prefix mount table, open-file descriptions dengan generation handle
+  dan offset independen, serta `sync`/busy-unmount lifecycle. Kernel memasang
+  partisi UdinFS tervalidasi di `/` dan perangkat `/dev/null`, `/dev/zero`,
+  `/dev/console`, `/dev/tty`; partisi nonkosong yang gagal checker tidak
+  diformat ulang.
+- Descriptor per proses berkapasitas 16 mempertahankan fd 0/1/2 dan pipe yang
+  sudah ada, serta menambahkan VFS file. Syscall `OPEN`, `CLOSE`, `READ`,
+  `WRITE`, `LSEEK`, `MKDIR`, `UNLINK`, dan `STAT` memvalidasi serta menyalin
+  buffer/path user-space sebelum operasi VFS. Close dan process reap
+  melepaskan open-file reference serta melakukan sync.
+- Ring 3 QEMU memverifikasi mkdir/create, multi-step write/seek/readback,
+  `stat`, `/dev/zero`, `/dev/null`, `EFAULT` untuk pointer kernel, `ENOENT`
+  untuk path hilang, unlink/cleanup dan consistency checker pasca-operasi.
+  Host tests memeriksa mount routing,
+  penolakan non-directory/traversal, device semantics, read/write/seek,
+  `O_TRUNC`, `O_APPEND`, dan unmount saat fd aktif. `docs/VFS.md`,
+  `docs/UDINSYS_ABI.md`, dan `docs/STORAGE.md` mencatat kontrak dan batas.
+- **Verifikasi Tahap 9:** `cargo fmt --all -- --check`, `make test`,
+  `make build`, serta `make qemu-test` lulus untuk APIC/NX 1-vCPU, SMP 4/8,
+  PIC/no-NX, dan KVM SMP 4 pada host yang tersedia.
+- Batas yang tersisa: mount `/sys`, permission/ownership, dan VFS concurrency
+  AP belum tersedia. VFS berada di BSP dan tetap mewarisi keterbatasan
+  durability UdinFS tanpa journaling.
 
 ### 10. Input, Terminal, dan Konsol
 
@@ -770,51 +839,82 @@ memiliki aturan lifecycle dan error yang teruji.
   transfer 64-bit aligned dan `u32` hanya pada tepi alignment. Startup splash,
   console awal, burst input, clear, dan scrollback melakukan flush setelah
   batch, tanpa menahan lock allocator selama transfer MMIO.
+  Font sekarang memakai glyph 5x10 di sel 6x12: baseline berada di baris 7,
+  descender `g`, `j`, `p`, `q`, `y`, koma, dan titik koma berlanjut ke baris
+  8-9. Glyph dimulai satu piksel di bawah atas sel, dengan satu piksel ruang
+  bawah agar redraw baris berikutnya tidak menimpa ekor. Host tests memeriksa
+  seluruh ASCII cetak: hanya tujuh glyph berekor tersebut yang boleh memiliki
+  piksel di baris descender; tes shadow buffer memastikan baris berikutnya
+  tidak menimpa piksel kaki huruf.
   Buffer fixed-capacity menyimpan hingga 256 baris total; PageUp/PageDown
   menavigasi riwayat, dan output baru mengembalikan tampilan ke baris aktif.
   TTY kanonis mengedit baris hingga 128 byte, mengubah Tab menjadi satu spasi,
   dan menaruh hingga 8 baris selesai ke antrean; Enter menyerahkan baris dan
-  menampilkan prompt baru. Kernel menjalankan built-in `help`, `clear`, `mem`,
-  dan `uptime`; perintah tak dikenal dan argumen yang tidak didukung dilaporkan.
-  `clear` hanya menghapus konsol framebuffer. Host tests memeriksa parser dan
-  QEMU APIC/NX menguji dispatch lewat input keyboard; QEMU PIC/no-NX mencapai
-  idle. Ini bukan shell umum: proses, argumen, dan program user-space belum
-  tersedia. Parser ANSI mendukung SGR 8 warna/bright, bold/reset, CSI erase
-  line/screen, serta cursor position/movement `H`/`f`, `A`-`D`, `G`, dan `d`;
-  sequence malformed dibuang. Extended color belum didukung. QEMU screendump
-  sebelumnya mengonfirmasi teks berwarna.
-- Shell user-space tetap bergantung pada proses, syscall, dan eksekusi program;
-  virtual console tetap opsional.
+  menampilkan prompt baru. Built-in kernel `help`, `clear`, `mem`, dan `uptime`
+  dipertahankan untuk fallback diagnostik; setelah `/bin/udsh` diluncurkan,
+  TTY kanonis diteruskan ke user-space. Parser ANSI mendukung SGR 8 warna/
+  bright, bold/reset, CSI erase line/screen, serta cursor position/movement
+  `H`/`f`, `A`-`D`, `G`, dan `d`; sequence malformed dibuang. Extended color
+  belum didukung. QEMU screendump sebelumnya mengonfirmasi teks berwarna.
+- Shell user-space `udsh` dan utilitas `/bin` kini berjalan dari UdinFS; parser
+  bersama diuji di host, sementara QEMU menjalankan redirection, pipeline,
+  built-in, VFS utilities, status `$?`, dan respawn PID 1. Ini shell dasar,
+  bukan implementasi POSIX penuh. Virtual console tetap opsional.
 - USB xHCI/HID menjadi target kompatibilitas lanjutan, bukan prasyarat klaim
   input PS/2.
 
-**Gate input/terminal terpenuhi sebagian:** keyboard menghasilkan input teks
-untuk built-in command kernel; tampilan framebuffer dan jalur serial tersedia
-untuk diagnosis. Shell user-space tetap menunggu tahap proses dan syscall.
+**Gate input/terminal terpenuhi untuk shell dasar:** keyboard menghasilkan
+input TTY kanonis yang blocking bagi proses user; konsol serial/framebuffer
+menampilkan prompt dan output shell. Kernel command dispatcher hanya menjadi
+fallback diagnostik setelah shell user-space aktif.
 
 ### 11. Runtime User-space dan `udin-init`
 
-- Buat target user-space, entry runtime, allocator, dan pustaka `libudin`
-  minimal di atas UdinSys.
-- Jalankan `udin-init` sebagai PID 1; mount filesystem dan mulai layanan
-  minimum.
-- Definisikan perilaku jika init atau layanan penting gagal.
-
-**Gate:** boot berakhir pada init user-space yang berjalan stabil, melaporkan
-error, dan dapat memulai proses pengguna.
+- **Gate Tahap 11 terpenuhi.** Workspace `user` membangun ELF64
+  `x86_64-unknown-none`; `libudin` menyediakan `_start`, wrapper syscall,
+  allocator `SYS_MMAP`/`SYS_MUNMAP`, dan `print!`/`println!`.
+- Loader membaca ELF dari VFS, menolak header/segmen invalid, W+X, overlap,
+  dan alamat di luar lower-half; membangun stack argv/envp 16-byte aligned
+  dengan batas argumen/string dan rollback address-space.
+- Kernel memasang UdinFS/VFS sebelum meluncurkan `/sbin/init` dengan fd 0/1/2
+  console. PID 1 melakukan self-check perangkat/VFS, spawn/waitpid, negative
+  spawn, wait-any, dan TTY blocking; proses anak yatim direparent dan direap
+  melalui `waitpid(-1)` dalam loop tidur, bukan busy-loop.
+- Kegagalan menemukan/memvalidasi init dan exit tak terduga dilaporkan lewat
+  COM1 serta diagnostic console fallback. Proses user dan mutasi address-space
+  tetap BSP-only; PID 1 adalah peran proses pertama, bukan nilai numerik
+  generasi/slot ProcessId.
+- **Verifikasi aktual:** `cargo fmt --all -- --check`, user workspace format/
+  tests, `make test` (197 host tests), `make build`, serta `make qemu-test`
+  lulus pada APIC/NX 1-vCPU, SMP 4/8, PIC/no-NX, dan KVM SMP 4 yang tersedia.
+  Workspace user menambah 3 host tests allocator.
 
 ### 12. `udsh` dan Utilitas
 
-- Implementasikan shell dengan tokenizer/parser, perintah, argumen, cwd,
-  environment, exit status, dan eksekusi program.
-- Built-in command kernel `help`/`clear`/`mem`/`uptime` sudah tersedia sebagai
-  tahap awal dan bukan pengganti shell user-space.
-- Tambahkan redirection/pipeline/background hanya setelah proses, file, dan IPC
-  terkait siap.
-- Bangun utilitas file/sistem yang diperlukan penggunaan harian.
-
-**Gate:** pengguna dapat masuk ke shell, menjalankan program, memeriksa dan
-memanipulasi file, serta melihat error/exit status secara konsisten.
+- **Gate Tahap 12 terpenuhi.** `shared/shell` menyediakan tokenizer/parser host
+  testable untuk quote/escape, `$VAR`/`$?`, pipeline, redirection, background,
+  dan syntax error. `user/udsh` menyediakan REPL blocking, PATH/PWD, built-in,
+  eksekusi foreground/background, redirection, pipeline dengan `SYS_PIPE`, dan
+  pengumpulan status anak.
+- `SYS_SPAWN_STDIO` menyalin konfigurasi yang tervalidasi, menduplikasi fd
+  pilihan ke fd 0/1/2 anak, serta mempertahankan refcount endpoint pipe dan
+  deskripsi file bersama dengan offset bersama. UdinFS image berisi `/sbin/init`,
+  `/bin/udsh`, dan alias multi-call `/bin/udbox` untuk `ls`, `cat`, `mkdir`,
+  `rmdir`, `rm`, `cp`, `mv`, `touch`, `stat`, `grep`, `wc`, `uptime`, `uname`,
+  dan `echo`.
+- PID 1 meluncurkan dan respawn `/bin/udsh` setelah exit dengan jeda 250 ms,
+  sambil memanen anak lain. Setelah shell aktif, dispatcher kernel berhenti
+  mengambil baris TTY; fallback diagnostik tetap aktif bila init gagal.
+- Host tests menguji parser, environment, normalisasi cwd/path, flag parser,
+  allocator `libudin`, dan refcount/offset VFS. QEMU menguji `pwd`, `mkdir`,
+  `cd`, redirection `echo`, `cat`, `ls`, `cp`, pipeline `grep`, `wc`, `stat`,
+  `rm`, `rmdir`, `uptime`, `$?` nonzero, dan respawn shell.
+- **Verifikasi aktual:** kedua `cargo fmt --all -- --check` (root dan workspace
+  `user`), `make test` lulus (201 root/shared tests + 6 `libudin` tests),
+  `make build` lulus, dan `make qemu-test` lulus untuk APIC/NX 1-vCPU, SMP 4,
+  SMP 8, PIC/no-NX, serta KVM SMP 4 yang tersedia. Build hanya melaporkan
+  future-incompatibility notice toolchain pada `core`, tanpa warning baru dari
+  kode proyek.
 
 ### 13. Networking
 
@@ -884,8 +984,9 @@ Udin OS dapat disebut **siap dipakai untuk penggunaan dasar** setelah clean
 build dapat menghasilkan image bootable, boot stabil, kernel mengelola memori,
 input dan output terminal berfungsi, user-space terisolasi dapat menjalankan
 init/shell/program, dan penyimpanan UdinFS dapat digunakan secara andal.
-Proses build dan tes harus dapat diulang serta keterbatasan perangkat keras
-didokumentasikan.
+Tahap 12 menyediakan shell user-space dasar, program `/bin` yang diverifikasi,
+dan supervisi shell oleh PID 1. Proses build dan tes harus dapat diulang serta
+keterbatasan perangkat keras dan keterbatasan shell non-POSIX didokumentasikan.
 
 Networking, SMP, GUI, Secure Boot, dan dukungan perangkat fisik yang lebih luas
 merupakan kemampuan lanjutan: jangan menyatakan semuanya tersedia sebagai

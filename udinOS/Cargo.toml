@@ -10,6 +10,9 @@ members = [
   "shared/terminal",
   "shared/udinsys",
   "shared/elf",
+  "shared/storage",
+  "shared/vfs",
+  "tools/storage-image",
   "bootloader/udinboot",
   "kernel",
 ]
